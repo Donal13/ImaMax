@@ -127,3 +127,7 @@ imamax/
   icons.py             built-in toolbar/menu icons (tinted to the theme)
   utils.py             image loading, PIL/Qt conversion, compositing, zoom stops
 ```
+
+## License
+
+ImaMax is released under the [MIT License](LICENSE).
