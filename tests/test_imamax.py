@@ -173,6 +173,18 @@ class AppTest(unittest.TestCase):
                 with Image.open(target) as im:
                     self.assertEqual(im.n_frames, 3)
 
+    def test_animation_is_protected_without_qts_webp_plugin(self):
+        path = self.animation("anim.webp")  # Ubuntu packages the plugin separately
+        before = path.read_bytes()
+        with mock.patch.object(utils.QImageReader, "read", lambda _self: utils.QImage()):
+            v = self.open(path)
+        self.assertTrue(v._is_animation)
+        v._on_flip_h()
+        with mock.patch.object(QFileDialog, "getSaveFileName",
+                               staticmethod(lambda _p, _t, start, *a: (start, "PNG (*.png)"))):
+            self.assertTrue(v._on_save())
+        self.assertEqual(path.read_bytes(), before)
+
     def test_missing_extension_comes_from_the_filter(self):
         v = self.open(self.photo())
         self.assertTrue(self.save_as(v, self.dir / "my.holiday", "JPEG (*.jpg *.jpeg)"))

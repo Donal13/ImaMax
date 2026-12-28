@@ -75,10 +75,11 @@ On Kubuntu, Ubuntu or Debian, install the system libraries first for the best
 desktop integration (native file dialogs and theme):
 
 ```bash
-sudo apt install python3-pyqt6 python3-pyqt6.qtsvg python3-pil
+sudo apt install python3-pyqt6 python3-pyqt6.qtsvg python3-pil qt6-image-formats-plugins
 ```
 
-Without them, the installer downloads PyQt6 and Pillow into a private
+(`qt6-image-formats-plugins` lets animated WebP files play.) Without the
+PyQt6 packages, the installer downloads PyQt6 and Pillow into a private
 environment instead.
 
 - **Update:** `git pull && bash install.sh`

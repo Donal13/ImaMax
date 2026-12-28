@@ -57,7 +57,9 @@ def load_image(filepath):
     # Pillow reads some files Qt can't (which ones depends on Qt's plugins)
     try:
         with Image.open(filepath) as im:
-            return pil_to_qpixmap(ImageOps.exif_transpose(im)), False
+            # Shown as a still, but saving must know there are more frames
+            is_animated = getattr(im, "is_animated", False)
+            return pil_to_qpixmap(ImageOps.exif_transpose(im)), is_animated
     except Exception:  # Pillow raises many types on damaged files
         return QPixmap(), False
 

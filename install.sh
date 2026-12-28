@@ -86,7 +86,7 @@ else
         if ! "$PY" -m venv "$DEST/venv"; then
             rm -rf "$DEST/venv"
             fail "couldn't create a Python environment. On Kubuntu, Ubuntu or Debian, either
-  sudo apt install python3-pyqt6 python3-pyqt6.qtsvg python3-pil   (recommended)
+  sudo apt install python3-pyqt6 python3-pyqt6.qtsvg python3-pil qt6-image-formats-plugins   (recommended)
   sudo apt install python3-venv
 and run this again."
         fi
