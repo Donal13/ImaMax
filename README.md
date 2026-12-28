@@ -26,6 +26,9 @@ your screen. Built with PyQt6 and Pillow.
 - Folder navigation in natural order (`img2` before `img10`), animated GIF
   playback, EXIF-aware orientation
 - Undo/redo, unsaved-changes protection, safe move-to-trash
+- Careful saving: keeps camera details (EXIF) and color profiles, never
+  overwrites an animation with a single frame, and leaves the original intact
+  if a save fails
 - Full screen that hides everything but the image; right-click context menu
 - Remembers window geometry, last folder, recent files, and view options
 
@@ -48,7 +51,7 @@ at your screen's resolution; presets cover common monitors and phones.
 - **Frame each image**: drag to reposition it, wheel to zoom, `F` to fit the
   whole image instead of filling the cell, `R` to rotate. A warning appears
   if an image would be enlarged enough to look soft.
-- **Style**: gap, outer margin, rounded corners and background colour.
+- **Style**: gap, outer margin, rounded corners and background color.
 - **Finish**: *Set as Wallpaper* saves to `~/Pictures/Wallpapers` and applies
   it (KDE Plasma, GNOME/Cinnamon or Windows); *Save As* writes PNG, JPEG or
   WebP; *Open in Viewer* hands it to the main window for further editing.
@@ -59,18 +62,42 @@ window, until you quit.
 ## Install
 
 ```bash
-pip install -r requirements.txt
+git clone https://github.com/Donal13/ImaMax.git
+cd ImaMax
+bash install.sh
 ```
+
+This adds ImaMax to your application menu and to *Open With* in your file
+manager, plus an `imamax` command. It installs for your user only and doesn't
+need root.
+
+On Kubuntu, Ubuntu or Debian, install the system libraries first for the best
+desktop integration (native file dialogs and theme):
+
+```bash
+sudo apt install python3-pyqt6 python3-pyqt6.qtsvg python3-pil
+```
+
+Without them, the installer downloads PyQt6 and Pillow into a private
+environment instead.
+
+- **Update:** `git pull && bash install.sh`
+- **Remove:** `bash install.sh --uninstall` (settings in `~/.config/ImaMax` are kept)
+- **Make it the default viewer:** right-click an image ▸ *Properties* ▸ change
+  the *Open with* application, or run
+  `xdg-mime default ImaMax.desktop image/png image/jpeg image/webp image/gif`
+
+If ImaMax stops starting after a distribution upgrade, run `bash install.sh`
+again. It needs Python 3.9+, PyQt6 6.4+ and Pillow 9.1+.
 
 ## Run
 
 ```bash
-python3 image_viewer.py [image]
+imamax [image or folder]
 ```
 
-To add it to your application menu, copy `ImaMax.desktop` to
-`~/.local/share/applications/` and edit its `Exec=` line to point at wherever
-`image_viewer.py` lives.
+To run it without installing: `pip install -r requirements.txt`, then
+`python3 image_viewer.py [image or folder]`.
 
 ## Keyboard shortcuts
 
@@ -105,7 +132,7 @@ drag outside to start over; `Shift` keeps proportions; arrow keys nudge
 (`Shift`: 10 px); `X` swaps portrait/landscape; `Ctrl+A` resets; `Space`+drag
 or middle-drag pans; `Enter` or double-click crops; `Esc` cancels.
 
-**In the Wallpaper Maker:** arrow keys select a neighbouring cell;
+**In the Wallpaper Maker:** arrow keys select a neighboring cell;
 `Ctrl+Shift`+arrow pastes beside it; `F` fit/fill, `R` rotate, `0` reset,
 `+`/`-` zoom the image; `Delete` removes the cell.
 
@@ -125,7 +152,11 @@ imamax/
   wallpaper.py         Wallpaper Maker window and its interactive canvas
   mosaic.py            mosaic model: split-tree layout, templates, rendering
   icons.py             built-in toolbar/menu icons (tinted to the theme)
-  utils.py             image loading, PIL/Qt conversion, compositing, zoom stops
+  utils.py             image loading and saving, PIL/Qt conversion, compositing
+  imamax.svg           application icon
+install.sh             per-user installer for Linux desktops
+ImaMax.desktop         menu entry (install.sh fills in the path)
+tests/                 python3 -m unittest discover tests
 ```
 
 ## License

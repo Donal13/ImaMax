@@ -1,9 +1,11 @@
 """Main ImaMax window."""
 
+import html
 import os
+import shutil
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QPointF, QRect, QSettings, QSize, Qt, QTimer, QUrl
+from PyQt6.QtCore import QEvent, QFile, QPointF, QRect, QSettings, QSize, Qt, QTimer, QUrl
 from PyQt6.QtGui import (
     QAction, QColor, QCursor, QDesktopServices, QGuiApplication, QKeySequence,
     QMouseEvent, QMovie, QTransform,
@@ -17,22 +19,19 @@ from PyQt6.QtWidgets import (
 from . import __version__
 from .canvas import ImageCanvas
 from .dialogs import (
-    AdjustmentsDialog, PasteDialog, ResizeDialog, ShortcutsDialog, action_label, shortcut_text,
+    AdjustmentsDialog, PasteDialog, ResizeDialog, ShortcutsDialog, action_label, ask_save_path,
+    shortcut_text,
 )
 from .icons import icon
 from .utils import (
-    LOSSY_FORMATS, MAX_ZOOM, MIN_ZOOM, SUPPORTED_FORMATS, apply_adjustments, clipboard_pixmap,
-    compose_side_by_side, is_default_adjustments, load_image, natural_key,
-    pil_to_qpixmap, qpixmap_to_pil, resize_pixmap, step_zoom,
+    LOSSY_FORMATS, MAX_ZOOM, MIN_ZOOM, OPEN_FILTER, SUPPORTED_FORMATS, apply_adjustments, can_save,
+    clipboard_pixmap, compose_side_by_side, is_default_adjustments, load_image, natural_key,
+    pil_to_qpixmap, qpixmap_to_pil, resize_pixmap, save_image, step_zoom,
 )
-from .widgets import CropBar, ZoomControl
-
-try:
-    from send2trash import send2trash
-except ImportError:
-    send2trash = None
+from .widgets import CropBar, ZoomControl, busy_cursor
 
 UNDO_LIMIT = 30
+UNDO_MEMORY = 1024 ** 3  # bytes of pixels kept for undo: big photos fill memory fast
 MAX_RECENT_FILES = 10
 PREVIEW_MAX_DIM = 1600  # adjustments preview works on a downscaled copy
 VIEW_BG = QColor(43, 43, 43)
@@ -66,10 +65,10 @@ EXTRA_SHORTCUTS = [
         ("Cancel", "Esc"),
     ]),
     ("Wallpaper Maker", [
-        ("Select a neighbouring cell", "Arrow keys"),
+        ("Select a neighboring cell", "Arrow keys"),
         ("Paste the clipboard beside the cell", "Ctrl+Shift+arrow"),
         ("Reposition / zoom an image", "Drag, mouse wheel"),
-        ("Swap images, or dock one beside another", "Ctrl+drag onto a cell (centre / edge)"),
+        ("Swap images, or dock one beside another", "Ctrl+drag onto a cell (center / edge)"),
         ("Resize cells", "Drag the gap between them"),
         ("Fit / fill, rotate, reset the image", "F, R, 0"),
         ("Remove the cell", "Delete"),
@@ -81,7 +80,7 @@ EXTRA_SHORTCUTS = [
         ("Toggle fit / 100%", "Double-click"),
         ("Previous / next image", "Mouse back / forward buttons"),
         ("More actions", "Right-click"),
-        ("Open an image", "Drop a file, or double-click the empty window"),
+        ("Open an image", "Drop a file or folder, or double-click the empty window"),
     ]),
 ]
 
@@ -97,6 +96,7 @@ class ImageViewer(QMainWindow):
         self._settings = QSettings("ImaMax", "ImaMax")
         self._current_file = None
         self._file_size = None
+        self._is_animation = False  # the file on disk has more than one frame
         self._pixmap = None       # full-resolution image (first frame if animated)
         self._movie = None        # QMovie when displaying an animation
         self._zoom_factor = 1.0
@@ -104,7 +104,7 @@ class ImageViewer(QMainWindow):
         self._saved_key = None    # cacheKey of the pixmap as last loaded/saved
         self._dir_files = []
         self._dir_index = -1
-        self._undo_stack = []
+        self._undo_stack = []     # [(pixmap, file, file is an animation)]
         self._redo_stack = []
         self._crop_mode = False
         self._adjust_preview_pil = None
@@ -124,6 +124,7 @@ class ImageViewer(QMainWindow):
         self._restore_view_settings()
         self._update_actions()
         self._update_title()
+        self._update_status()
 
         geometry = self._settings.value("geometry")
         if geometry is not None:
@@ -131,8 +132,8 @@ class ImageViewer(QMainWindow):
         else:
             self.resize(1200, 800)
 
-        if filepath and os.path.isfile(filepath):
-            self.open_file(filepath)
+        if filepath:
+            self.open_path(filepath)
 
     # ── UI Setup ─────────────────────────────────────────────────────
 
@@ -158,8 +159,9 @@ class ImageViewer(QMainWindow):
         self._scroll_area.viewport().installEventFilter(self)
 
         self._canvas = ImageCanvas()
-        self._canvas.set_placeholder("Open an image",
-                                     "Double-click, press Ctrl+O, or drop a file here")
+        self._canvas.set_placeholder(
+            "Open an image", "Double-click or press Ctrl+O, drop a file or folder here, "
+                             "or paste with Ctrl+V  ·  F1 lists every shortcut")
         self._canvas.crop_changed.connect(self._on_crop_selection_changed)
         self._canvas.crop_drag_active.connect(self._on_crop_drag_active)
         self._canvas.crop_apply_requested.connect(self._on_crop_apply)
@@ -420,16 +422,18 @@ class ImageViewer(QMainWindow):
 
     def _rebuild_recent_menu(self):
         self._recent_menu.clear()
+        self._recent_menu.setToolTipsVisible(True)
         files = [f for f in self._recent_files() if os.path.isfile(f)]
         for f in files:
-            action = QAction(os.path.basename(f), self)
+            action = QAction(os.path.basename(f).replace("&", "&&"), self._recent_menu)
             action.setStatusTip(f)
+            action.setToolTip(f)
             action.triggered.connect(lambda checked, p=f: self.open_file(p))
             self._recent_menu.addAction(action)
         self._recent_menu.setEnabled(bool(files))
         if files:
             self._recent_menu.addSeparator()
-            clear = QAction("Clear Recent", self)
+            clear = QAction("Clear Recent", self._recent_menu)
             clear.triggered.connect(self._clear_recent)
             self._recent_menu.addAction(clear)
 
@@ -439,15 +443,38 @@ class ImageViewer(QMainWindow):
 
     # ── File Operations ──────────────────────────────────────────────
 
-    def open_file(self, filepath, confirm=True):
+    def open_path(self, path):
+        """Open a file, or the first image in a folder (command line, drops)."""
+        path = os.path.abspath(path)
+        if os.path.isdir(path):
+            files = self._images_in(path)
+            if not files:
+                QMessageBox.information(self, "Open Folder", f"There are no images in\n{path}")
+                return
+            if self._confirm_discard():
+                previous = self._dir_files, self._dir_index
+                self._dir_files, self._dir_index = files, -1
+                if not self._go_to_index(0, 1, confirm=False):
+                    self._dir_files, self._dir_index = previous
+        elif not os.path.exists(path):
+            QMessageBox.warning(self, "Open Image", f"This file doesn't exist:\n{path}")
+        else:
+            self.open_file(path)
+
+    def open_file(self, filepath, confirm=True, quiet=False):
+        """Show an image file. Returns False if it was cancelled or can't be read."""
         if confirm and not self._confirm_discard():
-            return
+            return False
         filepath = os.path.abspath(filepath)
         pixmap, is_animated = load_image(filepath)
         if pixmap.isNull():
-            QMessageBox.warning(self, "Error", f"Could not load image:\n{filepath}")
-            return
+            if not quiet:
+                QMessageBox.warning(self, "Open Image",
+                                    "This file couldn't be opened. It may be damaged, or not a "
+                                    f"supported image type.\n\n{filepath}")
+            return False
         self._current_file = filepath
+        self._is_animation = is_animated
         try:
             self._file_size = os.path.getsize(filepath)
         except OSError:
@@ -464,19 +491,20 @@ class ImageViewer(QMainWindow):
         self._settings.setValue("last_dir", os.path.dirname(filepath))
         self._update_title()
         self._update_status()
+        return True
+
+    @staticmethod
+    def _images_in(folder):
+        try:
+            with os.scandir(folder) as entries:
+                files = [e.path for e in entries
+                         if e.name.lower().endswith(SUPPORTED_FORMATS) and e.is_file()]
+        except OSError:
+            return []
+        return sorted(files, key=natural_key)
 
     def _scan_directory(self, filepath):
-        d = os.path.dirname(filepath)
-        try:
-            names = os.listdir(d)
-        except OSError:
-            names = []
-        files = sorted(
-            [os.path.join(d, f) for f in names
-             if os.path.splitext(f)[1].lower() in SUPPORTED_FORMATS
-             and os.path.isfile(os.path.join(d, f))],
-            key=natural_key,
-        )
+        files = self._images_in(os.path.dirname(filepath))
         self._dir_files = files
         try:
             self._dir_index = files.index(os.path.abspath(filepath))
@@ -496,7 +524,7 @@ class ImageViewer(QMainWindow):
             QMessageBox.StandardButton.Save,
         )
         if ret == QMessageBox.StandardButton.Save:
-            return self._do_save()
+            return self._on_save()
         return ret == QMessageBox.StandardButton.Discard
 
     def _on_movie_frame(self, _frame):
@@ -511,15 +539,38 @@ class ImageViewer(QMainWindow):
             if self._pixmap is not None:
                 self._canvas.set_frame(self._pixmap)
 
-    def _set_image(self, pixmap, clear_undo=False, record_undo=True):
+    def _file_state(self):
+        return self._current_file, self._is_animation
+
+    def _set_untitled(self, pixmap):
+        """Show an image that has no file yet; Undo returns to the previous file."""
+        previous = self._file_state()
+        self._current_file = None
+        self._file_size = None
+        self._is_animation = False
+        self._set_image(pixmap, undo_file=previous)
+        self._update_status()
+
+    def _trim_undo(self):
+        """Drop the oldest steps beyond the count or memory limit (always keep one)."""
+        stack = self._undo_stack
+        del stack[:-UNDO_LIMIT]
+        used, keep = 0, 0
+        for pixmap, *_file in reversed(stack):
+            used += pixmap.width() * pixmap.height() * 4
+            if keep and used > UNDO_MEMORY:
+                break
+            keep += 1
+        del stack[:len(stack) - keep]
+
+    def _set_image(self, pixmap, clear_undo=False, record_undo=True, undo_file=None):
         if self._crop_mode:
             self._exit_crop_mode()
         old = self._pixmap
         is_edit = record_undo and not clear_undo and old is not None
         if is_edit:
-            self._undo_stack.append(old)
-            if len(self._undo_stack) > UNDO_LIMIT:
-                self._undo_stack.pop(0)
+            self._undo_stack.append((old, *(undo_file or self._file_state())))
+            self._trim_undo()
             self._redo_stack.clear()
         if clear_undo:
             self._undo_stack.clear()
@@ -587,9 +638,7 @@ class ImageViewer(QMainWindow):
         else:
             start_dir = self._settings.value("last_dir") or str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open Image", start_dir,
-            "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tiff *.tif *.webp *.ico *.ppm *.svg);;All Files (*)"
-        )
+            self, "Open Image", start_dir, OPEN_FILTER)
         if path:
             self.open_file(path)
 
@@ -607,8 +656,17 @@ class ImageViewer(QMainWindow):
         if not path:
             return self._on_save_as()
         quality = self._save_quality_for(path)
-        if not self._pixmap.save(path, None, quality):
-            QMessageBox.warning(self, "Error", "Could not save the file.")
+        try:
+            with busy_cursor():
+                if (self._is_animation and self._current_file and not self._is_modified()
+                        and self._same_type(path, self._current_file)):
+                    if not os.path.exists(path) or not os.path.samefile(path, self._current_file):
+                        shutil.copyfile(self._current_file, path)  # keeps every frame
+                    quality = -1
+                else:
+                    save_image(self._pixmap, path, quality, metadata_from=self._current_file)
+        except OSError as e:
+            QMessageBox.warning(self, "Save Image", f"Couldn't save {path}\n\n{e}")
             return False
         self._saved_key = self._pixmap.cacheKey()
         try:
@@ -623,21 +681,40 @@ class ImageViewer(QMainWindow):
             self._status_bar.showMessage("Saved.", 3000)
         return True
 
+    @staticmethod
+    def _same_type(a, b):
+        return os.path.splitext(a)[1].lower() == os.path.splitext(b)[1].lower()
+
     def _on_save(self):
-        self._do_save()
+        """Save over the current file when that's safe, else ask for a new name."""
+        path = self._current_file
+        if path and not self._is_modified() and os.path.exists(path):
+            self._status_bar.showMessage("No changes to save.", 3000)
+            return True
+        if path and self._is_animation:
+            QMessageBox.information(
+                self, "Save Image", "Editing keeps only one frame of an animation, so the edited "
+                "picture will be saved as a new file. The original stays as it is.")
+            return self._on_save_as()
+        if path and not can_save(path):
+            return self._on_save_as()  # e.g. SVG: readable but not writable
+        return self._do_save()
 
     def _on_save_as(self):
         if self._pixmap is None:
             return False
         start = self._current_file or os.path.join(
             self._settings.value("last_dir") or str(Path.home()), "image.png")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Image As", start,
-            "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp);;TIFF (*.tiff);;WebP (*.webp);;All Files (*)"
-        )
+        keep_frames = self._is_animation and not self._is_modified()
+        if keep_frames:
+            pass  # a straight copy, whatever the format
+        elif self._is_animation or not can_save(start):
+            start = os.path.splitext(start)[0] + ".png"
+        path = self._ask_save_path(start, keep_frames)
         if not path:
             return False
-        if os.path.splitext(path)[1].lower() in LOSSY_FORMATS:
+        copying = keep_frames and self._same_type(path, self._current_file)
+        if os.path.splitext(path)[1].lower() in LOSSY_FORMATS and not copying:
             quality, ok = QInputDialog.getInt(
                 self, "Save Quality", "Encoder quality (1–100):",
                 int(self._settings.value("save_quality", 90)), 1, 100)
@@ -646,13 +723,34 @@ class ImageViewer(QMainWindow):
             self._settings.setValue("save_quality", quality)
         if not self._do_save(path):
             return False
-        self._current_file = path
+        if not copying:
+            self._stop_movie()  # the new file is a still
+        # Undo steps of this image now belong to the new file; steps from before
+        # a paste still belong to theirs
+        old, new = self._file_state(), (path, copying)
+        for stack in (self._undo_stack, self._redo_stack):
+            stack[:] = [(pm, *(new if tuple(state) == old else state)) for pm, *state in stack]
+        self._current_file, self._is_animation = new
         self._scan_directory(path)
         self._add_recent(path)
         self._settings.setValue("last_dir", os.path.dirname(path))
         self._update_title()
         self._update_status()
         return True
+
+    def _ask_save_path(self, start, keep_frames):
+        if keep_frames and not can_save(start):  # GIF: can be copied but not written
+            ext = os.path.splitext(start)[1].lower()
+            path, _ = QFileDialog.getSaveFileName(self, "Save Animation As", start,
+                                                  f"{ext[1:].upper()} animation (*{ext})")
+            if path and not path.lower().endswith(ext):
+                path += ext
+                if os.path.exists(path) and QMessageBox.question(
+                        self, "Save Animation As", f"{os.path.basename(path)} already exists. "
+                        "Replace it?") != QMessageBox.StandardButton.Yes:
+                    return None
+            return path or None
+        return ask_save_path(self, "Save Image As", start)
 
     def _on_open_folder(self):
         if self._current_file:
@@ -665,82 +763,89 @@ class ImageViewer(QMainWindow):
         self._step_directory(-1)
 
     def _on_first(self):
-        self._go_to_index(0)
+        self._go_to_index(0, 1)
 
     def _on_last(self):
-        self._go_to_index(len(self._dir_files) - 1)
+        self._go_to_index(len(self._dir_files) - 1, -1)
 
     def _step_directory(self, step):
         if self._dir_files:
-            self._go_to_index((self._dir_index + step) % len(self._dir_files))
+            self._go_to_index((self._dir_index + step) % len(self._dir_files), step)
 
-    def _go_to_index(self, index):
-        if not self._dir_files or index == self._dir_index or not self._confirm_discard():
-            return
-        self._dir_index = index
-        self.open_file(self._dir_files[index], confirm=False)
+    def _go_to_index(self, index, step, confirm=True):
+        """Open the image at `index`, or the nearest readable one after it in the
+        direction of `step`. Returns False if none could be opened."""
+        if index == self._dir_index or (confirm and not self._confirm_discard()):
+            return False
+        files, skipped = self._dir_files, []
+        for i in range(len(files)):
+            path = files[(index + i * step) % len(files)]
+            if path == self._current_file:
+                break  # been all the way round
+            if self.open_file(path, confirm=False, quiet=True):
+                if skipped:
+                    what = skipped[0] if len(skipped) == 1 else f"{len(skipped)} files"
+                    self._status_bar.showMessage(f"Skipped {what} — couldn't be opened.", 5000)
+                return True
+            skipped.append(os.path.basename(path))
+        self._status_bar.showMessage("No other images here could be opened.", 5000)
+        return False
 
     def _on_delete(self):
         if not self._current_file:
             return
         name = os.path.basename(self._current_file)
-        if send2trash is not None:
-            reply = QMessageBox.question(
-                self, "Confirm Delete", f"Move to trash?\n{name}",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-        else:
-            reply = QMessageBox.warning(
-                self, "Confirm Delete",
-                f"The Send2Trash package is not installed, so this will "
-                f"PERMANENTLY delete the file — it cannot be undone.\n\n{name}\n\n"
-                "Delete anyway?  (pip install Send2Trash to get trash support)",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-        try:
-            if send2trash is not None:
-                send2trash(self._current_file)
-            else:
-                os.remove(self._current_file)
-        except OSError as e:
-            QMessageBox.warning(self, "Error", f"Could not delete the file:\n{e}")
+        reply = QMessageBox.question(
+            self, "Move to Trash", f"Move {name} to the trash?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._stop_movie()  # it holds the file open
+        if not QFile.moveToTrash(self._current_file)[0]:
+            QMessageBox.warning(self, "Move to Trash",
+                                f"{name} couldn't be moved to the trash, so it was left alone. The "
+                                "folder may be read-only, or on a drive that has no trash.")
             return
 
-        deleted = self._current_file
-        self._saved_key = self._pixmap.cacheKey() if self._pixmap else None
-        if deleted in self._dir_files:
-            self._dir_files.remove(deleted)
-        if self._dir_files:
-            self._dir_index = min(self._dir_index, len(self._dir_files) - 1)
-            self.open_file(self._dir_files[self._dir_index], confirm=False)
-        else:
-            self._stop_movie()
-            self._pixmap = None
-            self._current_file = None
-            self._file_size = None
-            self._show_placeholder()
-            self._update_status()
-            self._update_actions()
-            self._update_title()
+        deleted, index = self._current_file, max(0, self._dir_index)
+        self._current_file = None
+        self._saved_key = self._pixmap.cacheKey()
+        self._dir_files = [f for f in self._dir_files if f != deleted]
+        self._dir_index = -1
+        if self._dir_files and self._go_to_index(min(index, len(self._dir_files) - 1), 1, confirm=False):
+            return
+        self._pixmap = None
+        self._file_size = None
+        self._is_animation = False
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._show_placeholder()
+        self._update_status()
+        self._update_actions()
+        self._update_title()
 
     # ── Undo / Redo ──────────────────────────────────────────────────
 
     def _on_undo(self):
         if not self._undo_stack or self._crop_mode:
             return
-        self._redo_stack.append(self._pixmap)
-        self._restore(self._undo_stack.pop())
+        self._redo_stack.append((self._pixmap, *self._file_state()))
+        self._restore(*self._undo_stack.pop())
 
     def _on_redo(self):
         if not self._redo_stack or self._crop_mode:
             return
-        self._undo_stack.append(self._pixmap)
-        self._restore(self._redo_stack.pop())
+        self._undo_stack.append((self._pixmap, *self._file_state()))
+        self._restore(*self._redo_stack.pop())
 
-    def _restore(self, pixmap):
+    def _restore(self, pixmap, filepath, is_animation):
+        if filepath != self._current_file:  # undoing a paste that replaced the image
+            try:
+                self._file_size = os.path.getsize(filepath) if filepath else None
+            except OSError:
+                self._file_size = None
+        self._current_file, self._is_animation = filepath, is_animation
         self._show_pixmap(pixmap, keep_view=pixmap.size() == self._pixmap.size())
 
     # ── Clipboard ────────────────────────────────────────────────────
@@ -760,12 +865,9 @@ class ImageViewer(QMainWindow):
     def _on_paste_replace(self):
         pixmap = clipboard_pixmap()
         if pixmap.isNull():
-            QMessageBox.information(self, "Paste", "No image found on clipboard.")
+            self._status_bar.showMessage("There's no image on the clipboard.", 4000)
             return
-        self._current_file = None
-        self._file_size = None
-        self._set_image(pixmap)
-        self._update_title()
+        self._set_untitled(pixmap)
 
     def _on_paste_side(self):
         """The star feature: paste clipboard image to a chosen side of the current image."""
@@ -775,7 +877,8 @@ class ImageViewer(QMainWindow):
 
         clip_pixmap = clipboard_pixmap()
         if clip_pixmap.isNull():
-            QMessageBox.information(self, "Paste to Side", "No image found on clipboard.")
+            QMessageBox.information(self, "Paste to Side", "There's no image on the clipboard. Copy a "
+                                    "picture first, then paste it beside this one.")
             return
 
         dlg = PasteDialog(self._pixmap, clip_pixmap, self._settings, self)
@@ -815,10 +918,7 @@ class ImageViewer(QMainWindow):
         """Show an image made elsewhere (the Wallpaper Maker) as a new, unsaved image."""
         if self._crop_mode:
             self._exit_crop_mode()
-        self._current_file = None
-        self._file_size = None
-        self._set_image(pixmap)
-        self._update_title()
+        self._set_untitled(pixmap)
         self._status_bar.showMessage("Wallpaper opened here — use Save As to keep it.", 5000)
         self.raise_()
         self.activateWindow()
@@ -986,8 +1086,9 @@ class ImageViewer(QMainWindow):
 
         values = dlg.get_values()
         if accepted and not is_default_adjustments(values):
-            full = apply_adjustments(qpixmap_to_pil(base), values)
-            self._set_image(pil_to_qpixmap(full))
+            with busy_cursor():
+                full = pil_to_qpixmap(apply_adjustments(qpixmap_to_pil(base), values))
+            self._set_image(full)
             self._status_bar.showMessage("Adjustments applied.", 3000)
 
     def _on_adjust_preview(self, values):
@@ -1001,11 +1102,13 @@ class ImageViewer(QMainWindow):
     def _on_grayscale(self):
         if not self._pixmap:
             return
-        pil = qpixmap_to_pil(self._pixmap)
-        alpha = pil.getchannel("A")
-        gray = pil.convert("L").convert("RGBA")
-        gray.putalpha(alpha)
-        self._set_image(pil_to_qpixmap(gray))
+        with busy_cursor():
+            pil = qpixmap_to_pil(self._pixmap)
+            alpha = pil.getchannel("A")
+            gray = pil.convert("L").convert("RGBA")
+            gray.putalpha(alpha)
+            pixmap = pil_to_qpixmap(gray)
+        self._set_image(pixmap)
 
     def _on_resize(self):
         if not self._pixmap:
@@ -1014,11 +1117,8 @@ class ImageViewer(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             new_w, new_h = dlg.get_size()
             if (new_w, new_h) != (self._pixmap.width(), self._pixmap.height()):
-                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-                try:
+                with busy_cursor():
                     resized = resize_pixmap(self._pixmap, new_w, new_h, dlg.get_method())
-                finally:
-                    QApplication.restoreOverrideCursor()
                 self._set_image(resized)
                 self._status_bar.showMessage(f"Resized to {new_w} × {new_h} px.", 3000)
 
@@ -1211,11 +1311,11 @@ class ImageViewer(QMainWindow):
         if self._current_file:
             rows.extend(self._exif_rows(self._current_file))
 
-        html = "<table cellpadding='4'>"
-        for k, v in rows:
-            html += f"<tr><td><b>{k}</b></td><td>{v}</td></tr>"
-        html += "</table>"
-        QMessageBox.information(self, "Properties", html)
+        text = "".join(f"<tr><td><b>{k}</b></td><td>{html.escape(str(v))}</td></tr>" for k, v in rows)
+        box = QMessageBox(QMessageBox.Icon.NoIcon, "Properties", f"<table cellpadding='4'>{text}</table>",
+                          QMessageBox.StandardButton.Close, self)
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.exec()
 
     @staticmethod
     def _exif_rows(filepath):
@@ -1226,11 +1326,24 @@ class ImageViewer(QMainWindow):
             with Image.open(filepath) as im:
                 rows.append(("Format", f"{im.format} ({im.mode})"))
                 exif = im.getexif()
-                for tag, label in ((271, "Camera make"), (272, "Camera model"),
-                                   (306, "Date taken")):
-                    value = exif.get(tag)
+                details = exif.get_ifd(0x8769)
+                for value, label in ((exif.get(271), "Camera make"), (exif.get(272), "Camera model"),
+                                     (details.get(36867) or exif.get(306), "Date taken")):
                     if value:
-                        rows.append((label, str(value).strip()))
+                        rows.append((label, str(value).strip("\0 ")))
+                settings = []
+                if details.get(33434):
+                    t = float(details[33434])
+                    settings.append(f"1/{round(1 / t)} s" if 0 < t < 0.5 else f"{t:g} s")
+                if details.get(33437):
+                    settings.append(f"f/{float(details[33437]):.1f}")
+                if details.get(34855):
+                    iso = details[34855]
+                    settings.append(f"ISO {iso[0] if isinstance(iso, tuple) else iso}")
+                if details.get(37386):
+                    settings.append(f"{float(details[37386]):g} mm")
+                if settings:
+                    rows.append(("Exposure", "   ".join(settings)))
         except Exception:
             pass
         return rows
@@ -1243,7 +1356,8 @@ class ImageViewer(QMainWindow):
             "clipboard paste-to-side support.</p>"
             "<p><b>Key Feature:</b> Ctrl+Shift+V to paste a clipboard image "
             "to the top, bottom, left, or right of the current image.</p>"
-            "<p>Built with PyQt6 &amp; Pillow.</p>"
+            "<p>Built with PyQt6 &amp; Pillow. "
+            "<a href='https://github.com/Donal13/ImaMax'>github.com/Donal13/ImaMax</a></p>"
         )
 
     def _on_shortcuts(self):
@@ -1331,15 +1445,15 @@ class ImageViewer(QMainWindow):
             self._restore_chrome()  # left full screen via the window manager
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
         urls = event.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
-            if os.path.isfile(path):
-                self.open_file(path)
+            if path:
+                self.open_path(path)
 
     def closeEvent(self, event):
         if self._maker is not None and self._maker.has_unsaved_work():

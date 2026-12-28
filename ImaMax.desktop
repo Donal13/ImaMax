@@ -1,10 +1,12 @@
 [Desktop Entry]
-Name=ImaMax
-Comment=Image viewer with clipboard paste-to-side support
-Exec=python3 /home/donal/Documents/image_viewer.py %f
-Icon=image-viewer
-Terminal=false
 Type=Application
-Categories=Graphics;Viewer;
+Name=ImaMax
+GenericName=Image Viewer
+Comment=View, edit and combine images, and build mosaic wallpapers
+Exec=imamax %f
+Icon=imamax
+Terminal=false
+Categories=Graphics;Viewer;RasterGraphics;
+Keywords=picture;photo;image;crop;resize;wallpaper;collage;
 StartupWMClass=ImaMax
-MimeType=image/png;image/jpeg;image/gif;image/bmp;image/tiff;image/webp;image/svg+xml;
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/tiff;image/webp;image/avif;image/svg+xml;image/x-portable-pixmap;image/vnd.microsoft.icon;

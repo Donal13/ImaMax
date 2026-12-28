@@ -1,16 +1,20 @@
 """Dialogs: paste-to-side, resize, live-preview adjustments, keyboard shortcuts."""
 
+import os
+
 from PyQt6.QtCore import QEvent, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractSpinBox, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
-    QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QSlider, QSpinBox,
+    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSlider, QSpinBox,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .icons import icon, swatch
-from .utils import ADJUSTMENT_DEFAULTS, paste_layout
+from .utils import (
+    ADJUSTMENT_DEFAULTS, SAVE_FILTERS, can_save, paste_layout, save_filter_for, with_image_suffix,
+)
 
 PREVIEW_THUMB = 480  # longest side of the thumbnails the paste preview draws
 
@@ -147,10 +151,10 @@ class PasteDialog(QDialog):
         self._gap_spin = QSpinBox()
         self._gap_spin.setRange(0, 1000)
         self._gap_spin.setSuffix(" px")
-        self._gap_spin.setToolTip("Space between the two images, filled with the fill colour")
+        self._gap_spin.setToolTip("Space between the two images, filled with the fill color")
         form.addRow("Spacing:", self._gap_spin)
         self._color_btn = QPushButton()
-        self._color_btn.setToolTip("Colour for the spacing and any uncovered area (supports transparency)")
+        self._color_btn.setToolTip("Color for the spacing and any uncovered area (supports transparency)")
         self._color_btn.clicked.connect(self._pick_color)
         form.addRow("Fill color:", self._color_btn)
         self._result_label = QLabel()
@@ -549,6 +553,27 @@ class ShortcutsDialog(QDialog):
                 child.setHidden(not match)
                 any_visible |= match
             group.setHidden(not any_visible)
+
+
+def ask_save_path(parent, title, start, filters=SAVE_FILTERS):
+    """Ask where to save an image. Returns a path of a writable type, or None."""
+    preferred = save_filter_for(start)
+    chosen, name_filter = QFileDialog.getSaveFileName(
+        parent, title, start, ";;".join(filters), preferred if preferred in filters else filters[0])
+    if not chosen:
+        return None
+    path = with_image_suffix(chosen, name_filter)
+    if not can_save(path):
+        ext = os.path.splitext(path)[1]
+        QMessageBox.warning(parent, title, f"ImaMax can open {ext} files but not write them.\n"
+                                           "Please choose PNG, JPEG, WebP, TIFF or BMP.")
+        return None
+    if path != chosen and os.path.exists(path):  # the dialog only checked the name as typed
+        reply = QMessageBox.question(parent, title,
+                                     f"{os.path.basename(path)} already exists. Replace it?")
+        if reply != QMessageBox.StandardButton.Yes:
+            return None
+    return path
 
 
 def action_label(action):

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from PyQt6.QtCore import QDateTime, QPointF, QRectF, QSize, QStandardPaths, Qt, pyqtSignal
 from PyQt6.QtGui import (
@@ -26,12 +27,16 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .dialogs import ask_save_path
 from .icons import icon, swatch
 from .mosaic import (
     Cell, Mosaic, Split, cell_piece, cell_placement, clamp_center, draw_piece,
     render, templates,
 )
-from .utils import SUPPORTED_FORMATS, clipboard_pixmap, load_image, screen_pixel_size
+from .utils import (
+    LOSSY_FORMATS, OPEN_FILTER, SAVE_FILTERS, SUPPORTED_FORMATS, clipboard_pixmap, load_image,
+    save_image, screen_pixel_size,
+)
 
 ACCENT = QColor(74, 158, 255)
 VIEW_BG = QColor(30, 30, 30)
@@ -47,7 +52,7 @@ COMMON_SIZES = [
     ("Ultrawide", 2560, 1080), ("Ultrawide QHD", 3440, 1440),
     ("Super ultrawide", 5120, 1440), ("Phone", 1080, 2400),
 ]
-BACKGROUNDS = [("Black", "#000000"), ("Charcoal", "#1c1c1c"), ("Grey", "#7f7f7f"), ("White", "#ffffff")]
+BACKGROUNDS = [("Black", "#000000"), ("Charcoal", "#1c1c1c"), ("Gray", "#7f7f7f"), ("White", "#ffffff")]
 SIDE_NAMES = {"left": "Left", "right": "Right", "top": "Above", "bottom": "Below"}
 SIDE_KEYS = {"left": "Left", "right": "Right", "top": "Up", "bottom": "Down"}
 ARROW_SIDES = {Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right",
@@ -55,7 +60,6 @@ ARROW_SIDES = {Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right",
 ZONE_LABELS = {"center": "Swap", "left": "Dock left", "right": "Dock right",
                "top": "Dock above", "bottom": "Dock below"}
 HINT = "Drag to reposition · wheel to zoom · Ctrl+drag to swap or dock · drag the gaps to resize"
-IMAGE_FILTER = "Images (" + " ".join("*" + ext for ext in SUPPORTED_FORMATS) + ");;All Files (*)"
 
 
 class MosaicView(QWidget):
@@ -821,7 +825,7 @@ class WallpaperMaker(QMainWindow):
         self._bg_btn.setIconSize(QSize(18, 18))
         self._bg_btn.setText("Custom…")
         self._bg_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self._bg_btn.setToolTip("Choose any background colour")
+        self._bg_btn.setToolTip("Choose any background color")
         self._bg_btn.clicked.connect(self._pick_background)
         swatches.addWidget(self._bg_btn)
         swatches.addStretch()
@@ -1023,6 +1027,7 @@ class WallpaperMaker(QMainWindow):
         self._template_sig = sig
         while self._tiles.count():
             item = self._tiles.takeAt(0)
+            item.widget().hide()  # deletion waits for the event loop
             item.widget().deleteLater()
         for i, (name, tree) in enumerate(templates(n, aspect)):
             b = QToolButton()
@@ -1120,9 +1125,9 @@ class WallpaperMaker(QMainWindow):
     def _choose_files(self, multiple=True):
         start = self._settings.value("wallpaper/last_dir") or self._settings.value("last_dir") or ""
         if multiple:
-            paths, _ = QFileDialog.getOpenFileNames(self, "Add Images", start, IMAGE_FILTER)
+            paths, _ = QFileDialog.getOpenFileNames(self, "Add Images", start, OPEN_FILTER)
         else:
-            path, _ = QFileDialog.getOpenFileName(self, "Choose Image", start, IMAGE_FILTER)
+            path, _ = QFileDialog.getOpenFileName(self, "Choose Image", start, OPEN_FILTER)
             paths = [path] if path else []
         if paths:
             self._settings.setValue("wallpaper/last_dir", os.path.dirname(paths[0]))
@@ -1291,7 +1296,7 @@ class WallpaperMaker(QMainWindow):
             self._changed()
 
     def _pick_background(self):
-        self._on_background(QColorDialog.getColor(self.mosaic.background, self, "Background Colour"))
+        self._on_background(QColorDialog.getColor(self.mosaic.background, self, "Background Color"))
 
     def _on_size_preset(self, index):
         size = self._size_combo.itemData(index)
@@ -1407,7 +1412,7 @@ class WallpaperMaker(QMainWindow):
             reply = QMessageBox.question(
                 self, "Wallpaper Maker",
                 f"{empty} cell{' is' if empty == 1 else 's are'} empty and will show the "
-                "background colour. Continue anyway?")
+                "background color. Continue anyway?")
             if reply != QMessageBox.StandardButton.Yes:
                 return None
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -1423,17 +1428,18 @@ class WallpaperMaker(QMainWindow):
         folder = (self._settings.value("wallpaper/save_dir")
                   or QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation))
         start = os.path.join(folder, f"wallpaper-{self.mosaic.width}x{self.mosaic.height}.png")
-        path, _ = QFileDialog.getSaveFileName(self, "Save Wallpaper", start,
-                                              "PNG (*.png);;JPEG (*.jpg *.jpeg);;WebP (*.webp)")
+        path = ask_save_path(self, "Save Wallpaper", start, SAVE_FILTERS[:3])
         if not path:
             return
-        lossy = os.path.splitext(path)[1].lower() in (".jpg", ".jpeg", ".webp")
-        if image.save(path, None, 95 if lossy else -1):
-            self._dirty = False
-            self._settings.setValue("wallpaper/save_dir", os.path.dirname(path))
-            self.statusBar().showMessage(f"Saved {path}", 5000)
-        else:
-            QMessageBox.warning(self, "Save Wallpaper", f"Couldn't save the file:\n{path}")
+        lossy = os.path.splitext(path)[1].lower() in LOSSY_FORMATS
+        try:
+            save_image(QPixmap.fromImage(image), path, 95 if lossy else -1)
+        except OSError as e:
+            QMessageBox.warning(self, "Save Wallpaper", f"Couldn't save {path}\n\n{e}")
+            return
+        self._dirty = False
+        self._settings.setValue("wallpaper/save_dir", os.path.dirname(path))
+        self.statusBar().showMessage(f"Saved {path}", 5000)
 
     def _on_set_wallpaper(self):
         image = self._render_checked()
@@ -1504,7 +1510,7 @@ def apply_wallpaper(path):
                 if r.returncode == 0:
                     return True, "KDE Plasma"
                 detail = (r.stderr or r.stdout).strip() or "plasma-apply-wallpaperimage failed"
-            url = "file://" + path
+            url = Path(path).as_uri()  # escapes spaces and accents
             for exe in ("qdbus6", "qdbus", "qdbus-qt6", "qdbus-qt5"):
                 qdbus = shutil.which(exe)
                 if qdbus:
@@ -1521,7 +1527,7 @@ def apply_wallpaper(path):
                 "gnome", "ubuntu", "unity", "budgie", "pantheon", "cinnamon")):
             schema = ("org.cinnamon.desktop.background" if "cinnamon" in desktop
                       else "org.gnome.desktop.background")
-            uri = "file://" + path
+            uri = Path(path).as_uri()
             r = subprocess.run(["gsettings", "set", schema, "picture-uri", uri],
                                capture_output=True, text=True, timeout=30)
             if r.returncode != 0:

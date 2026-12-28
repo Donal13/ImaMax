@@ -6,6 +6,8 @@ application palette. Icons render lazily at whatever size and device pixel
 ratio Qt asks for, so they stay crisp on HiDPI screens.
 """
 
+from pathlib import Path
+
 from PyQt6.QtCore import QByteArray, QRectF, QSize, Qt
 from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QIconEngine, QImage, QPainter, QPalette, QPixmap
 
@@ -154,6 +156,21 @@ def icon(name):
         else:
             _icon_cache[name] = QIcon(_SvgIconEngine(body))
     return _icon_cache[name]
+
+
+def app_icon():
+    """The ImaMax application icon."""
+    result = QIcon()
+    if QSvgRenderer is not None:
+        renderer = QSvgRenderer(str(Path(__file__).with_name("imamax.svg")))
+        for size in (16, 24, 32, 48, 64, 128, 256):
+            pm = QPixmap(size, size)
+            pm.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pm)
+            renderer.render(painter)
+            painter.end()
+            result.addPixmap(pm)
+    return result
 
 
 def swatch(color, size=QSize(16, 16)):

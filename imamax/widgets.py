@@ -1,8 +1,10 @@
-"""Tool widgets: the crop options bar and the status-bar zoom control."""
+"""Tool widgets: the crop options bar, the status-bar zoom control, busy cursor."""
+
+from contextlib import contextmanager
 
 from PyQt6.QtCore import QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+    QApplication, QComboBox, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
     QSpinBox, QToolButton, QWidget,
 )
 
@@ -31,8 +33,17 @@ RATIO_PRESETS = [
     ("19.5:9", (19.5, 9), "Modern phones — press X for portrait"),
 ]
 
-_SPEC_ROLE = Qt.ItemDataRole.UserRole
 _LABEL_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+@contextmanager
+def busy_cursor():
+    """Show the wait cursor during a slow operation."""
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        yield
+    finally:
+        QApplication.restoreOverrideCursor()
 
 
 CROP_HELP = (
@@ -85,7 +96,9 @@ class CropBar(QFrame):
         row.addWidget(title)
         row.addSpacing(10)
 
-        row.addWidget(QLabel("Aspect ratio"))
+        self._captions = [title, QLabel("Aspect ratio")]  # hidden when space is short
+        self._full_width = 0
+        row.addWidget(self._captions[1])
         self._ratio_combo = QComboBox()
         self._ratio_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._ratio_combo.setToolTip("Lock the selection to a shape")
@@ -118,7 +131,10 @@ class CropBar(QFrame):
             if label:
                 if key == "w":
                     row.addSpacing(8)
-                row.addWidget(QLabel(label))
+                caption = QLabel(label)
+                row.addWidget(caption)
+                if key != "h":
+                    self._captions.append(caption)
             spin = QSpinBox()
             spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
             spin.setKeyboardTracking(False)  # apply on Enter / Tab, not per keystroke
@@ -158,6 +174,18 @@ class CropBar(QFrame):
         buttons.accepted.connect(self.apply_requested)
         buttons.rejected.connect(self.cancel_requested)
         row.addWidget(buttons)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_captions()
+
+    def _fit_captions(self):
+        """Hide the captions rather than squash the buttons in a narrow window."""
+        if not self._captions[0].isHidden():
+            self._full_width = self.sizeHint().width()
+        show = self.width() >= self._full_width
+        for caption in self._captions:
+            caption.setVisible(show)
 
     # ── Driven by the viewer ─────────────────────────────────────────
 
@@ -222,6 +250,7 @@ class CropBar(QFrame):
                 size = screen_pixel_size(self.screen())
                 label = f"Screen ({size.width()} × {size.height()})"
             combo.setItemText(i, label)
+        self._fit_captions()
         self._swap_btn.setEnabled(combo.currentData() != (1, 1))
 
     def _on_ratio_selected(self, _index):

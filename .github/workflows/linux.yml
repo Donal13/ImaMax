@@ -1,0 +1,49 @@
+name: Linux
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-install:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: [system, venv]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install desktop tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb desktop-file-utils python3-venv \
+            libegl1 libgl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0
+      - name: Install PyQt6 and Pillow from Ubuntu
+        if: matrix.packages == 'system'
+        run: sudo apt-get install -y python3-pyqt6 python3-pyqt6.qtsvg python3-pil
+      - name: Install ImaMax (twice - the second run is an update)
+        run: |
+          bash install.sh
+          bash install.sh
+          [ -d ~/.local/share/imamax/venv ] && found=venv || found=system
+          [ "$found" = "${{ matrix.packages }}" ]
+          desktop-file-validate ~/.local/share/applications/ImaMax.desktop
+          ~/.local/bin/imamax --version
+      - name: Run the tests with the installed Python
+        run: |
+          py=/usr/bin/python3
+          [ "${{ matrix.packages }}" = system ] || py=~/.local/share/imamax/venv/bin/python
+          "$py" -m unittest discover -v tests
+      - name: Launch the app on a real X display
+        run: |
+          status=0
+          timeout 10 xvfb-run -a ~/.local/bin/imamax ~/.local/share/icons/hicolor/scalable/apps || status=$?
+          [ "$status" -eq 124 ]  # still running when the timeout ended it
+      - name: Uninstall
+        run: |
+          bash install.sh --uninstall
+          [ ! -e ~/.local/share/imamax ] && [ ! -e ~/.local/bin/imamax ]

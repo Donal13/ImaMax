@@ -1,25 +1,46 @@
-"""Shared helpers: image loading, PIL/Qt conversion, sorting, adjustments,
-paste-to-side compositing, resizing and zoom steps."""
+"""Shared helpers: image loading and saving, PIL/Qt conversion, sorting,
+adjustments, paste-to-side compositing, resizing and zoom steps."""
 
+import io
+import os
 import re
 from pathlib import Path
 
-from PyQt6.QtCore import QRect, QSize, Qt
-from PyQt6.QtGui import QColor, QGuiApplication, QImage, QImageReader, QPainter, QPixmap
-from PIL import Image, ImageEnhance, ImageFilter
+from PyQt6.QtCore import QBuffer, QIODevice, QRect, QSaveFile, QSize, Qt
+from PyQt6.QtGui import (
+    QColor, QGuiApplication, QImage, QImageReader, QImageWriter, QPainter, QPixmap,
+)
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps, features
 
 SUPPORTED_FORMATS = (
     ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".tif",
-    ".webp", ".ico", ".ppm", ".pgm", ".pbm", ".xbm", ".xpm", ".svg",
+    ".webp", ".ico", ".ppm", ".pgm", ".pbm", ".xbm", ".xpm", ".svg", ".jfif",
 )
 
-LOSSY_FORMATS = (".jpg", ".jpeg", ".webp")
+# Written with Pillow, which can carry the photo's metadata across
+_PILLOW_WRITERS = {
+    ".jpg": "JPEG", ".jpeg": "JPEG", ".jfif": "JPEG", ".png": "PNG",
+    ".webp": "WEBP", ".tif": "TIFF", ".tiff": "TIFF",
+}
+if "avif" in features.modules and features.check("avif"):  # Pillow 11.3+
+    SUPPORTED_FORMATS += (".avif",)
+    _PILLOW_WRITERS[".avif"] = "AVIF"
+
+LOSSY_FORMATS = (".jpg", ".jpeg", ".jfif", ".webp", ".avif")
+_ALPHA_FORMATS = (".png", ".webp", ".avif", ".tif", ".tiff", ".ico", ".xpm")
+
+OPEN_FILTER = "Images (" + " ".join("*" + ext for ext in SUPPORTED_FORMATS) + ");;All Files (*)"
+SAVE_FILTERS = ("PNG (*.png)", "JPEG (*.jpg *.jpeg)", "WebP (*.webp)", "TIFF (*.tiff *.tif)",
+                "BMP (*.bmp)", "All Files (*)")
+
+# Qt refuses images over 256 MB in memory by default: a 108 MP phone photo needs 430
+QImageReader.setAllocationLimit(2048)
 
 
 def natural_key(path):
     """Sort key that orders img2.png before img10.png."""
     name = Path(path).name.lower()
-    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
+    return [int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", name)]
 
 
 def load_image(filepath):
@@ -31,19 +52,137 @@ def load_image(filepath):
     reader.setAutoTransform(True)
     is_animated = reader.supportsAnimation() and reader.imageCount() > 1
     image = reader.read()
-    if image.isNull():
+    if not image.isNull():
+        return QPixmap.fromImage(image), is_animated
+    # Pillow reads some files Qt can't (which ones depends on Qt's plugins)
+    try:
+        with Image.open(filepath) as im:
+            return pil_to_qpixmap(ImageOps.exif_transpose(im)), False
+    except Exception:  # Pillow raises many types on damaged files
         return QPixmap(), False
-    return QPixmap.fromImage(image), is_animated
+
+
+# ── Saving ───────────────────────────────────────────────────────────
+
+# EXIF tags worth keeping: description, make, model, software, date, artist,
+# copyright, and the camera-settings and GPS blocks. The rest (orientation,
+# strip offsets…) describes the old pixels and would be wrong for the new ones.
+_KEPT_EXIF = {270, 271, 272, 305, 306, 315, 33432, 0x8769, 0x8825}
+
+
+def can_save(path):
+    """Can this file type be written?"""
+    ext = os.path.splitext(path)[1].lower()
+    return ext in _PILLOW_WRITERS or ext[1:].encode() in [
+        bytes(f) for f in QImageWriter.supportedImageFormats()]
+
+
+def save_filter_for(path):
+    """The SAVE_FILTERS entry matching a file name."""
+    ext = os.path.splitext(path)[1].lower()
+    return next((f for f in SAVE_FILTERS if ext and re.search(rf"\*{re.escape(ext)}\b", f)),
+                SAVE_FILTERS[-1])
+
+
+def with_image_suffix(path, name_filter):
+    """`path`, plus the chosen filter's extension if it doesn't end in an image type."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in SUPPORTED_FORMATS or can_save(path):
+        return path
+    match = re.search(r"\*(\.\w+)", name_filter)
+    return path + (match.group(1) if match else ".png")
+
+
+def _source_metadata(source, size):
+    """Pillow save options carrying over EXIF and colour profile from `source`."""
+    options = {}
+    try:
+        with Image.open(source) as im:
+            if im.info.get("icc_profile") and im.mode in ("RGB", "RGBA", "P"):
+                options["icc_profile"] = im.info["icc_profile"]
+            exif = im.getexif()
+            for tag in list(exif):
+                if tag not in _KEPT_EXIF:
+                    del exif[tag]
+            if len(exif):
+                details = exif.get_ifd(0x8769)
+                if 40962 in details:  # recorded pixel dimensions
+                    details[40962], details[40963] = size
+                options["exif"] = exif.tobytes()
+    except Exception:  # metadata is a bonus: never let it block a save
+        pass
+    return options
+
+
+def save_image(pixmap, path, quality=-1, metadata_from=None):
+    """Write a pixmap to `path`; the format follows the extension.
+
+    The file is encoded in memory and swapped into place, so a failure never
+    damages an existing file. Raises OSError with a readable message.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if pixmap.hasAlphaChannel() and ext not in _ALPHA_FORMATS:
+        flat = QPixmap(pixmap.size())
+        flat.fill(Qt.GlobalColor.white)  # otherwise transparency turns black
+        painter = QPainter(flat)
+        painter.drawPixmap(0, 0, pixmap)
+        painter.end()
+        pixmap = flat
+
+    if ext in _PILLOW_WRITERS:
+        options = {}
+        if ext in LOSSY_FORMATS and quality >= 0:
+            options["quality"] = quality
+        metadata = _source_metadata(metadata_from, (pixmap.width(), pixmap.height())) \
+            if metadata_from else {}
+        if ext in (".tif", ".tiff") and "exif" not in metadata:
+            options["compression"] = "tiff_lzw"  # this writer can't embed EXIF blocks
+        pil = qpixmap_to_pil(pixmap)
+        if not pixmap.hasAlphaChannel():
+            pil = pil.convert("RGB")
+        try:
+            out = io.BytesIO()
+            try:
+                pil.save(out, _PILLOW_WRITERS[ext], **options, **metadata)
+            except Exception:
+                if not metadata:
+                    raise
+                out = io.BytesIO()  # e.g. more EXIF than a JPEG can hold: save the picture
+                pil.save(out, _PILLOW_WRITERS[ext], **options)
+        except Exception as e:
+            raise OSError(f"The image couldn't be encoded: {e}") from e
+        data = out.getvalue()
+    else:
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        writer = QImageWriter(buffer, ext[1:].encode())
+        if not writer.write(pixmap.toImage()):
+            raise OSError(writer.errorString())
+        data = bytes(buffer.data())
+
+    out_file = QSaveFile(path)
+    out_file.setDirectWriteFallback(True)  # writable file in a read-only folder
+    if (not out_file.open(QIODevice.OpenModeFlag.WriteOnly)
+            or out_file.write(data) != len(data) or not out_file.commit()):
+        raise OSError(out_file.errorString())
 
 
 def clipboard_pixmap():
-    """Image on the clipboard as a QPixmap (null if there is none)."""
+    """Image on the clipboard — or an image file copied in a file manager — as
+    a QPixmap (null if there is none)."""
     clipboard = QGuiApplication.clipboard()
     pixmap = clipboard.pixmap()
     if pixmap.isNull():
         img = clipboard.image()
         if not img.isNull():
             pixmap = QPixmap.fromImage(img)
+    if pixmap.isNull():
+        mime = clipboard.mimeData()
+        for url in mime.urls() if mime is not None else []:
+            if url.isLocalFile() and url.toLocalFile().lower().endswith(SUPPORTED_FORMATS):
+                pixmap, _ = load_image(url.toLocalFile())
+                if not pixmap.isNull():
+                    break
     return pixmap
 
 

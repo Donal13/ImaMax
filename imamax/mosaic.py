@@ -272,6 +272,7 @@ class Mosaic:
             self.swap(src, target)
             return target
         contents = src.contents()
+        self.auto = False  # else remove() re-flows into new cells and `target` goes stale
         self.remove(src)
         moved = self.insert_beside(target, zone)
         moved.set_contents(contents)

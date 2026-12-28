@@ -1,10 +1,16 @@
 """Application entry point: theme, settings identity, argument handling."""
 
+import argparse
+import signal
 import sys
+import traceback
 
+from PyQt6.QtCore import QUrl
 from PyQt6.QtGui import QColor, QGuiApplication, QPalette
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
+from . import __version__
+from .icons import app_icon
 from .viewer import ImageViewer
 
 
@@ -35,14 +41,56 @@ def _dark_palette():
     return palette
 
 
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(prog="imamax", description="Image viewer with paste-to-side "
+                                     "and a wallpaper maker.")
+    parser.add_argument("path", nargs="?", help="image file, or a folder of images")
+    parser.add_argument("--version", action="version", version=f"ImaMax {__version__}")
+    return parser.parse_known_args(argv)[0]
+
+
+def _install_error_handler():
+    """Report unexpected errors in a dialog. By default PyQt aborts the whole
+    app instead, taking any unsaved work with it."""
+    showing = False
+
+    def handle(kind, value, tb):
+        nonlocal showing
+        details = "".join(traceback.format_exception(kind, value, tb))
+        sys.stderr.write(details)
+        if showing or QApplication.instance() is None:
+            return
+        showing = True
+        try:
+            QApplication.restoreOverrideCursor()
+            box = QMessageBox(QMessageBox.Icon.Warning, "ImaMax",
+                              "Something went wrong and that action didn't finish.",
+                              QMessageBox.StandardButton.Close, QApplication.activeWindow())
+            box.setInformativeText("You can keep working, but it's a good idea to save first.")
+            box.setDetailedText(details)
+            box.exec()
+        finally:
+            showing = False
+
+    sys.excepthook = handle
+
+
 def main():
+    _parse_args(sys.argv[1:])  # --help and --version work without a display
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl+C in a terminal quits
     app = QApplication(sys.argv)
     app.setApplicationName("ImaMax")
     app.setOrganizationName("ImaMax")
+    app.setApplicationVersion(__version__)
     # Lets KDE/Wayland associate the window with the .desktop launcher
     QGuiApplication.setDesktopFileName("ImaMax")
+    app.setWindowIcon(app_icon())
     app.setPalette(_dark_palette())
+    _install_error_handler()
 
-    viewer = ImageViewer(filepath=sys.argv[1] if len(sys.argv) > 1 else None)
+    path = _parse_args(app.arguments()[1:]).path  # Qt has removed its own options
+    if path and path.startswith("file:"):
+        path = QUrl(path).toLocalFile()
+    viewer = ImageViewer(filepath=path)
     viewer.show()
     sys.exit(app.exec())
