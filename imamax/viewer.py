@@ -1,39 +1,40 @@
 """Main ImaMax window."""
 
 import html
+import json
 import os
 import shutil
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QFile, QPointF, QRect, QSettings, QSize, Qt, QTimer, QUrl
+from PyQt6.QtCore import QEvent, QFile, QPoint, QPointF, QRect, QSettings, QSize, Qt, QTimer, QUrl
 from PyQt6.QtGui import (
     QAction, QColor, QCursor, QDesktopServices, QGuiApplication, QKeySequence,
     QMouseEvent, QMovie, QTransform,
 )
 from PyQt6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QDialog, QFileDialog, QInputDialog, QLabel,
+    QAbstractSpinBox, QApplication, QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
     QMainWindow, QMenu, QMessageBox, QScrollArea, QSizePolicy, QStatusBar,
     QToolBar, QVBoxLayout, QWidget,
 )
 
 from . import __version__
 from .canvas import ImageCanvas
+from .color import apply_edit, blur_radius, clean_edit
 from .dialogs import (
-    AdjustmentsDialog, PasteDialog, ResizeDialog, ShortcutsDialog, action_label, ask_save_path,
-    shortcut_text,
+    PasteDialog, ResizeDialog, ShortcutsDialog, action_label, ask_save_path, shortcut_text,
 )
 from .icons import icon
 from .utils import (
-    LOSSY_FORMATS, MAX_ZOOM, MIN_ZOOM, OPEN_FILTER, SUPPORTED_FORMATS, apply_adjustments, can_save,
-    clipboard_pixmap, compose_side_by_side, is_default_adjustments, load_image, natural_key,
-    pil_to_qpixmap, qpixmap_to_pil, resize_pixmap, save_image, step_zoom,
+    LOSSY_FORMATS, MAX_ZOOM, MIN_ZOOM, OPEN_FILTER, SUPPORTED_FORMATS, can_save,
+    clipboard_pixmap, compose_side_by_side, load_image, natural_key, pil_to_qpixmap,
+    qpixmap_to_pil, resize_pixmap, save_image, step_zoom,
 )
 from .widgets import CropBar, ZoomControl, busy_cursor
 
 UNDO_LIMIT = 30
 UNDO_MEMORY = 1024 ** 3  # bytes of pixels kept for undo: big photos fill memory fast
 MAX_RECENT_FILES = 10
-PREVIEW_MAX_DIM = 1600  # adjustments preview works on a downscaled copy
+PREVIEW_MAX_DIM = 1600  # the color preview works on a downscaled copy
 VIEW_BG = QColor(43, 43, 43)
 FULLSCREEN_BG = QColor(0, 0, 0)
 AUTOSCROLL_MAX = 40     # px per tick when dragging a crop past the view edge
@@ -42,15 +43,19 @@ AUTOSCROLL_MAX = 40     # px per tick when dragging a crop past the view edge
 IMAGE_ACTIONS = (
     "save", "save_as", "properties", "copy", "zoom_in", "zoom_out", "zoom_fit",
     "zoom_100", "crop", "resize_img", "rot_ccw", "rot_cw", "flip_h", "flip_v",
-    "adjust", "grayscale", "add_to_wallpaper",
+    "adjust", "filters", "grayscale", "add_to_wallpaper",
 )
 # Disabled while cropping: they would change the image under the selection
 # (and the arrow / Space / Home / End keys are needed by the crop tool)
 CROP_BLOCKED = (
     "prev", "next", "first", "last", "undo", "redo", "paste_replace", "paste_side",
-    "rot_ccw", "rot_cw", "flip_h", "flip_v", "adjust", "grayscale", "resize_img",
-    "delete_file",
+    "rot_ccw", "rot_cw", "flip_h", "flip_v", "adjust", "filters", "repeat_color", "grayscale",
+    "resize_img", "delete_file",
 )
+# Disabled while the color panel is open: they would act on the image without
+# the changes being previewed. Adjustments and Filters switch tabs instead.
+COLOR_BLOCKED = tuple(k for k in CROP_BLOCKED if k not in ("adjust", "filters")) + (
+    "crop", "save", "save_as", "copy", "add_to_wallpaper")
 
 EXTRA_SHORTCUTS = [
     ("Crop tool", [
@@ -62,6 +67,11 @@ EXTRA_SHORTCUTS = [
         ("Reset to the whole image", "Ctrl+A"),
         ("Pan the view", "Space + drag, middle drag"),
         ("Crop", "Enter, double-click inside"),
+        ("Cancel", "Esc"),
+    ]),
+    ("Adjustments and filters", [
+        ("Reset a slider", "Double-click it"),
+        ("Apply", "Enter"),
         ("Cancel", "Esc"),
     ]),
     ("Wallpaper Maker", [
@@ -107,7 +117,9 @@ class ImageViewer(QMainWindow):
         self._undo_stack = []     # [(pixmap, file, file is an animation)]
         self._redo_stack = []
         self._crop_mode = False
-        self._adjust_preview_pil = None
+        self._color_panel = None   # adjustments and filters, created on first use
+        self._color_source = None  # preview-sized Pillow image while the panel is open
+        self._color_part = (None, None)  # (key, Pillow image) of the part in view
         self._wheel_accum = 0
         self._forwarding_mouse = False
         self._chrome_state = None  # bar visibility saved while full screen
@@ -116,6 +128,10 @@ class ImageViewer(QMainWindow):
         self._autoscroll = QTimer(self)
         self._autoscroll.setInterval(30)
         self._autoscroll.timeout.connect(self._on_autoscroll)
+        self._color_timer = QTimer(self)  # keeps up with a slider without queueing renders
+        self._color_timer.setSingleShot(True)
+        self._color_timer.setInterval(15)
+        self._color_timer.timeout.connect(self._update_color_preview)
 
         self._create_actions()
         self._setup_ui()
@@ -169,8 +185,13 @@ class ImageViewer(QMainWindow):
         self._canvas.pan_delta.connect(self._on_pan)
         self._canvas.double_clicked.connect(self._on_double_click)
         self._scroll_area.setWidget(self._canvas)
+        for bar in (self._scroll_area.horizontalScrollBar(), self._scroll_area.verticalScrollBar()):
+            bar.valueChanged.connect(self._queue_color_preview)
         self._set_view_background(VIEW_BG)
-        central_layout.addWidget(self._scroll_area)
+        self._view_row = QHBoxLayout()  # the color panel joins on the right
+        self._view_row.setSpacing(0)
+        self._view_row.addWidget(self._scroll_area, 1)
+        central_layout.addLayout(self._view_row)
         self.setCentralWidget(central)
 
         bar = self._crop_bar
@@ -269,8 +290,12 @@ class ImageViewer(QMainWindow):
         act("rot_cw", "Rotate &Right", "Ctrl+R", self._on_rotate_cw, "Rotate 90° clockwise", "rotate_right")
         act("flip_h", "Flip &Horizontal", "H", self._on_flip_h, "Mirror left to right", "flip_h")
         act("flip_v", "Flip &Vertical", "V", self._on_flip_v, "Mirror top to bottom", "flip_v")
-        act("adjust", "&Adjustments…", "A", self._on_adjustments,
-            "Brightness, contrast, saturation, sharpness, blur", "adjust")
+        act("adjust", "&Adjustments…", "A", lambda: self._open_color_panel("adjust"),
+            "Exposure, contrast, highlights, shadows, temperature, vibrance, sharpness…", "adjust")
+        act("filters", "Fi&lters…", "F", lambda: self._open_color_panel("filters"),
+            "Give the image a ready-made look, or use .cube files", "filters")
+        act("repeat_color", "Rep&eat Last Adjustments", "Shift+A", self._on_repeat_color,
+            "Apply the last adjustments and filter to this image", "repeat")
         act("grayscale", "&Grayscale", None, self._on_grayscale, "Remove all color", "grayscale")
 
         # Go
@@ -299,7 +324,8 @@ class ImageViewer(QMainWindow):
         self.addToolBar(tb)
 
         groups = (("open", "save"), ("undo", "redo"), ("prev", "next"),
-                  ("rot_ccw", "rot_cw"), ("crop", "resize_img", "adjust"), ("copy", "paste_side", "wallpaper"))
+                  ("rot_ccw", "rot_cw"), ("crop", "resize_img", "adjust", "filters"),
+                  ("copy", "paste_side", "wallpaper"))
         for i, group in enumerate(groups):
             if i:
                 tb.addSeparator()
@@ -343,7 +369,7 @@ class ImageViewer(QMainWindow):
         menu("&View", ["zoom_in", "zoom_out", "zoom_100", "zoom_fit", None, "enlarge_small", None,
                        "fullscreen", None, "show_toolbar", "show_statusbar"])
         menu("&Image", ["crop", "resize_img", None, "rot_ccw", "rot_cw", "flip_h", "flip_v", None,
-                        "adjust", "grayscale"])
+                        "adjust", "filters", "repeat_color", "grayscale"])
         menu("&Go", ["prev", "next", None, "first", "last"])
         menu("&Tools", ["wallpaper", "add_to_wallpaper"])
         menu("&Help", ["shortcuts", None, "about", "about_qt"])
@@ -369,9 +395,10 @@ class ImageViewer(QMainWindow):
         has_nav = len(self._dir_files) > 1
         for k in ("prev", "next", "first", "last"):
             self._actions[k].setEnabled(has_nav)
-        if self._crop_mode:
-            for k in CROP_BLOCKED:
-                self._actions[k].setEnabled(False)
+        self._actions["repeat_color"].setEnabled(has_img and bool(self._last_color_edit()))
+        blocked = CROP_BLOCKED if self._crop_mode else COLOR_BLOCKED if self._color_source else ()
+        for k in blocked:
+            self._actions[k].setEnabled(False)
         self._actions["crop"].setChecked(self._crop_mode)
         self._actions["zoom_fit"].setChecked(has_img and self._fit_mode)
         self._zoom_control.setEnabled(has_img)
@@ -566,6 +593,7 @@ class ImageViewer(QMainWindow):
     def _set_image(self, pixmap, clear_undo=False, record_undo=True, undo_file=None):
         if self._crop_mode:
             self._exit_crop_mode()
+        self._close_color_panel()
         old = self._pixmap
         is_edit = record_undo and not clear_undo and old is not None
         if is_edit:
@@ -620,6 +648,7 @@ class ImageViewer(QMainWindow):
         if self._fit_mode:
             self._zoom_factor = self._fit_zoom()
         self._canvas.set_zoom(self._zoom_factor)
+        self._queue_color_preview()
         self._update_pannable()
         self._update_status()
         self._actions["zoom_fit"].setChecked(self._fit_mode)
@@ -828,13 +857,13 @@ class ImageViewer(QMainWindow):
     # ── Undo / Redo ──────────────────────────────────────────────────
 
     def _on_undo(self):
-        if not self._undo_stack or self._crop_mode:
+        if not self._undo_stack or self._crop_mode or self._color_source:
             return
         self._redo_stack.append((self._pixmap, *self._file_state()))
         self._restore(*self._undo_stack.pop())
 
     def _on_redo(self):
-        if not self._redo_stack or self._crop_mode:
+        if not self._redo_stack or self._crop_mode or self._color_source:
             return
         self._undo_stack.append((self._pixmap, *self._file_state()))
         self._restore(*self._redo_stack.pop())
@@ -1059,45 +1088,132 @@ class ImageViewer(QMainWindow):
         if self._pixmap:
             self._set_image(self._pixmap.transformed(QTransform().scale(1, -1)))
 
-    # ── Image Adjustments (via Pillow) ───────────────────────────────
+    # ── Adjustments and filters ──────────────────────────────────────
 
-    def _on_adjustments(self):
-        if not self._pixmap:
+    def _open_color_panel(self, tab):
+        if self._pixmap is None or self._crop_mode:
             return
+        if self._color_source is not None:  # already open
+            self._color_panel.show_tab(tab)
+            return
+        if self._color_panel is None:
+            from .color_panel import ColorPanel  # loaded on first use
+            self._color_panel = ColorPanel(self._settings)
+            self._color_panel.changed.connect(self._queue_color_preview)
+            self._color_panel.apply_requested.connect(self._on_color_apply)
+            self._color_panel.cancel_requested.connect(self._close_color_panel)
+            self._view_row.addWidget(self._color_panel)
         if self._movie is not None:
             self._stop_movie()
             self._status_bar.showMessage(
-                "Animation flattened to a single frame for editing.", 4000)
+                "Animation paused on its first frame for editing.", 4000)
 
-        base = self._pixmap
-        preview_src = base
-        if max(base.width(), base.height()) > PREVIEW_MAX_DIM:
-            preview_src = base.scaled(
+        source = self._pixmap
+        longest = max(source.width(), source.height())
+        if longest > PREVIEW_MAX_DIM:
+            source = source.scaled(
                 PREVIEW_MAX_DIM, PREVIEW_MAX_DIM,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation)
-        self._adjust_preview_pil = qpixmap_to_pil(preview_src)
+        self._color_source = qpixmap_to_pil(source)
+        self._color_panel.start(self._color_source, longest, tab, self._last_color_edit())
+        self._color_panel.show()
+        self._update_actions()
 
-        dlg = AdjustmentsDialog(self)
-        dlg.preview_requested.connect(self._on_adjust_preview)
-        accepted = dlg.exec() == QDialog.DialogCode.Accepted
-        self._adjust_preview_pil = None
-        self._canvas.set_preview(None)
-
-        values = dlg.get_values()
-        if accepted and not is_default_adjustments(values):
-            with busy_cursor():
-                full = pil_to_qpixmap(apply_adjustments(qpixmap_to_pil(base), values))
-            self._set_image(full)
-            self._status_bar.showMessage("Adjustments applied.", 3000)
-
-    def _on_adjust_preview(self, values):
-        if self._adjust_preview_pil is None:
+    def _close_color_panel(self):
+        if self._color_source is None:
             return
-        if is_default_adjustments(values):
-            self._canvas.set_preview(None)
-        else:
-            self._canvas.set_preview(pil_to_qpixmap(apply_adjustments(self._adjust_preview_pil, values)))
+        self._color_source, self._color_part = None, (None, None)
+        self._color_timer.stop()
+        self._color_panel.finish()
+        self._color_panel.hide()
+        self._canvas.set_preview(None)
+        self._scroll_area.setFocus()
+        self._update_actions()
+
+    def _queue_color_preview(self, *_args):
+        if self._color_source is not None and not self._color_timer.isActive():
+            self._color_timer.start()
+
+    def _update_color_preview(self):
+        if self._color_source is None:
+            return
+        edit = self._color_panel.edit() if self._color_panel.is_previewing() else {}
+        image, detail = self._color_source, (None, None)
+        longest = max(self._pixmap.width(), self._pixmap.height())
+        try:
+            if edit:
+                image = apply_edit(image, edit, longest, max(image.size) / longest)
+                part, rect, scale = self._color_view(edit)
+                if part is not None:
+                    detail = pil_to_qpixmap(apply_edit(part, edit, longest, scale)), rect
+        except ValueError as e:
+            self._status_bar.showMessage(f"This filter can't be used: {e}", 5000)
+        self._canvas.set_preview(None if image is self._color_source else pil_to_qpixmap(image), *detail)
+        visible = image.getchannel("A")  # leaves out fully transparent pixels
+        self._color_panel.set_histogram(image.convert("RGB").histogram(visible))
+
+    def _color_view(self, edit):
+        """The part of the image in view, at screen resolution, for an exact preview:
+        (Pillow image or None, its rect in the image, its scale)."""
+        full = self._pixmap
+        scale = min(1.0, self._zoom_factor * self._canvas.devicePixelRatioF())
+        # Blurring needs the surroundings of what's in view
+        blur = blur_radius(edit.get("adjust", {}).get("blur", 0), max(full.width(), full.height()))
+        margin = 8 + round(3 * blur)
+        rect = self._canvas.visible_image_rect().adjusted(-margin, -margin, margin, margin)
+
+        def snap(edge, step):
+            """Move an edge outward to where it falls on a whole screen pixel; between
+            pixels, the preview would be drawn slightly soft."""
+            return min((edge + step * i for i in range(24)),
+                       key=lambda v: round(abs(v * scale - round(v * scale)), 2))
+        rect = QRect(QPoint(snap(rect.left(), -1), snap(rect.top(), -1)),
+                     QPoint(snap(rect.right() + 1, 1) - 1, snap(rect.bottom() + 1, 1) - 1))
+        rect = rect.intersected(full.rect())
+        if rect.isEmpty():
+            return None, rect, scale
+        key = (full.cacheKey(), rect.getRect(), scale)
+        if self._color_part[0] != key:  # the same while sliders move
+            part = full if rect == full.rect() else full.copy(rect)
+            if scale < 1:
+                part = part.scaled(max(1, round(rect.width() * scale)), max(1, round(rect.height() * scale)),
+                                   Qt.AspectRatioMode.IgnoreAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+            self._color_part = key, qpixmap_to_pil(part)
+        return self._color_part[1], rect, scale
+
+    def _on_color_apply(self):
+        if self._color_source is None:
+            return
+        edit = self._color_panel.edit()
+        if not edit:
+            self._close_color_panel()
+        elif self._apply_color_edit(edit):
+            self._settings.setValue("color/last_edit", json.dumps(edit))
+            self._update_actions()
+            self._status_bar.showMessage("Applied. Shift+A does the same to another image.", 5000)
+
+    def _on_repeat_color(self):
+        edit = self._last_color_edit()
+        if self._pixmap is not None and edit and self._apply_color_edit(edit):
+            self._status_bar.showMessage("Last adjustments applied to this image.", 3000)
+
+    def _apply_color_edit(self, edit):
+        try:
+            with busy_cursor():
+                pixmap = pil_to_qpixmap(apply_edit(qpixmap_to_pil(self._pixmap), edit))
+        except ValueError as e:
+            QMessageBox.warning(self, "Filters", f"This filter can't be used: {e}")
+            return False
+        self._set_image(pixmap)  # closes the panel
+        return True
+
+    def _last_color_edit(self):
+        try:
+            return clean_edit(json.loads(self._settings.value("color/last_edit", "") or "{}"))
+        except (TypeError, ValueError):
+            return {}
 
     def _on_grayscale(self):
         if not self._pixmap:
@@ -1131,7 +1247,7 @@ class ImageViewer(QMainWindow):
             self._enter_crop_mode()
 
     def _enter_crop_mode(self):
-        if self._pixmap is None or self._crop_mode:
+        if self._pixmap is None or self._crop_mode or self._color_source:
             self._update_actions()
             return
         if self._movie is not None:
@@ -1275,7 +1391,7 @@ class ImageViewer(QMainWindow):
                 m.addAction(a[k])
         else:
             groups = (("copy", "paste_replace", "paste_side"), ("add_to_wallpaper",),
-                      ("rot_ccw", "rot_cw", "crop"),
+                      ("rot_ccw", "rot_cw", "crop"), ("adjust", "filters", "repeat_color"),
                       ("zoom_fit", "zoom_100", "fullscreen"), ("open_folder", "properties"),
                       ("delete_file",))
             for i, group in enumerate(groups):
@@ -1382,6 +1498,7 @@ class ImageViewer(QMainWindow):
                     self._display_image()
                 else:
                     self._update_pannable()
+                    self._queue_color_preview()
             elif t == QEvent.Type.Wheel:
                 if event.modifiers() & Qt.KeyboardModifier.ControlModifier and self._pixmap is not None:
                     # Accumulate so high-resolution wheels/touchpads step once per notch
@@ -1417,6 +1534,8 @@ class ImageViewer(QMainWindow):
         if key == Qt.Key.Key_Escape:
             if self._crop_mode:
                 self._on_crop_cancel()
+            elif self._color_source:
+                self._close_color_panel()
             elif self.isFullScreen():
                 self._leave_fullscreen()
             else:
@@ -1427,6 +1546,8 @@ class ImageViewer(QMainWindow):
                 self._scroll_area.setFocus()  # value committed; next Enter crops
             else:
                 self._on_crop_apply()
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._color_source:
+            self._on_color_apply()
         else:
             super().keyPressEvent(event)
 

@@ -27,6 +27,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from . import color
+from .color_panel import choose_cube_files
 from .dialogs import ask_save_path
 from .icons import icon, swatch
 from .mosaic import (
@@ -45,6 +47,7 @@ ZOOM_STEP = 1.15
 MAX_CELL_ZOOM = 8.0
 UNDO_LIMIT = 50
 SOFT_SCALE = 1.25      # warn when an image is enlarged more than this
+ADD_FILTERS = "add"    # entry in the filter list that opens a file dialog
 
 COMMON_SIZES = [
     ("Full HD", 1920, 1080), ("WUXGA", 1920, 1200), ("QHD", 2560, 1440),
@@ -414,12 +417,13 @@ class MosaicView(QWidget):
         dpr = self.devicePixelRatioF()
         radius = m.radius * s
         cells, dividers = m.layout()
+        coloring = m.coloring()
         for cell, rect in cells:
             vr = self.to_view(rect)
             if cell.pixmap is None:
                 self._paint_empty(p, vr, radius)
             else:
-                self._paint_image(p, cell, vr, radius, dpr)
+                self._paint_image(p, cell, vr, radius, dpr, coloring[cell])
 
         # Divider under the mouse / being dragged
         active = None
@@ -466,15 +470,15 @@ class MosaicView(QWidget):
         rect = self.mosaic.cell_rect(cell)
         return self.to_view(rect) if not rect.isNull() else QRectF()
 
-    def _paint_image(self, p, cell, vr, radius, dpr):
-        key = (cell.proxy.cacheKey(), cell.fit, cell.zoom, cell.center,
+    def _paint_image(self, p, cell, vr, radius, dpr, coloring):
+        key = (cell.proxy.cacheKey(), cell.fit, cell.zoom, cell.center, coloring,
                round(vr.x() * dpr), round(vr.y() * dpr), round(vr.width() * dpr), round(vr.height() * dpr))
         if key not in self._cache:
             if len(self._cache) > 300:
                 self._cache.clear()
             device_rect = QRectF(vr.x() * dpr, vr.y() * dpr, vr.width() * dpr, vr.height() * dpr)
             self._cache[key] = cell_piece(cell, device_rect, cell.proxy,
-                                          cell.proxy.width() / cell.pixmap.width())
+                                          cell.proxy.width() / cell.pixmap.width(), coloring)
         entry = self._cache[key]
         if entry:
             piece, pos, visible = entry
@@ -628,6 +632,7 @@ class WallpaperMaker(QMainWindow):
                 self.restoreGeometry(geometry)
             else:
                 self.resize(1280, 820)
+        self._populate_filters()  # some may have been added in the main window
         self.show()
         self.raise_()
         self.activateWindow()
@@ -832,6 +837,30 @@ class WallpaperMaker(QMainWindow):
         form.addLayout(swatches, 3, 1)
         col.addWidget(box)
 
+        # Color
+        box = QGroupBox("Color")
+        form = QGridLayout(box)
+        form.addWidget(QLabel("Match"), 0, 0)
+        self._match = _SliderSpin(0, 100, " %")
+        self._match.setToolTip("Bring the images closer to one brightness and color balance, "
+                               "so they look like a set")
+        self._match.valueChanged.connect(lambda v: self._on_color("match", v))
+        form.addWidget(self._match, 0, 1)
+        form.addWidget(QLabel("Filter"), 1, 0)
+        self._filter_combo = QComboBox()
+        self._filter_combo.setToolTip("Give every image the same look (the background keeps its color)")
+        self._filter_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._filter_combo.activated.connect(self._on_filter)
+        form.addWidget(self._filter_combo, 1, 1)
+        self._strength_name = QLabel("Strength")
+        form.addWidget(self._strength_name, 2, 0)
+        self._strength = _SliderSpin(0, 100, " %")
+        self._strength.setToolTip("How much of the filter to mix in")
+        self._strength.valueChanged.connect(lambda v: self._on_color("filter_strength", v))
+        form.addWidget(self._strength, 2, 1)
+        col.addWidget(box)
+
         # Selected cell
         self._cell_box = QGroupBox("Selected image")
         v = QVBoxLayout(self._cell_box)
@@ -916,6 +945,7 @@ class WallpaperMaker(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFixedWidth(330)
         self._populate_sizes()
+        self._populate_filters()
         return scroll
 
     def _populate_sizes(self):
@@ -933,6 +963,29 @@ class WallpaperMaker(QMainWindow):
             combo.addItem(f"{name} — {w} × {h}", (w, h))
         combo.addItem("Custom size", None)
         combo.blockSignals(False)
+
+    def _populate_filters(self):
+        combo = self._filter_combo
+        combo.clear()
+        combo.addItem("None", None)
+        in_user_group = False
+        for filter_id, name in color.available_filters():  # built-in first, then the user's
+            if color.is_user_filter(filter_id) and not in_user_group:
+                in_user_group = True
+                combo.insertSeparator(combo.count())
+            combo.addItem(name, filter_id)
+        combo.insertSeparator(combo.count())
+        combo.addItem(icon("open"), "Add .cube files…", ADD_FILTERS)
+        self._show_filter()
+
+    def _show_filter(self):
+        """Point the combo box at the design's filter."""
+        combo, current = self._filter_combo, self.mosaic.filter
+        index = combo.findData(current.id) if current else 0
+        if index < 0:  # in use here, but since removed from the list
+            combo.insertItem(1, current.name, current.id)
+            index = 1
+        combo.setCurrentIndex(index)
 
     # ── Change plumbing ──────────────────────────────────────────────
 
@@ -1008,6 +1061,11 @@ class WallpaperMaker(QMainWindow):
         for attr, ctrl in self._style.items():
             ctrl.setValue(getattr(m, attr))
         self._bg_btn.setIcon(swatch(m.background, QSize(18, 18)))
+        self._match.setValue(m.match)
+        self._strength.setValue(m.filter_strength)
+        for w in (self._strength_name, self._strength):
+            w.setEnabled(m.filter is not None)
+        self._show_filter()
 
     def _update_actions(self):
         a = self._actions
@@ -1104,6 +1162,7 @@ class WallpaperMaker(QMainWindow):
         self._push_undo()
         self.mosaic.root = Cell()
         self.mosaic.auto = True
+        self.mosaic.reset_color()
         self.view.select(self.mosaic.root)
         self._dirty = False
         self._changed(dirty=False)
@@ -1288,11 +1347,36 @@ class WallpaperMaker(QMainWindow):
             self._settings.setValue(f"wallpaper/{attr}", value)
             self._changed()
 
-    def _on_background(self, color):
-        if color.isValid() and color != self.mosaic.background:
+    def _on_background(self, shade):
+        if shade.isValid() and shade != self.mosaic.background:
             self._push_undo()
-            self.mosaic.background = QColor(color)
-            self._settings.setValue("wallpaper/background", color.name())
+            self.mosaic.background = QColor(shade)
+            self._settings.setValue("wallpaper/background", shade.name())
+            self._changed()
+
+    def _on_color(self, attr, value):
+        if getattr(self.mosaic, attr) != value:
+            self._push_undo(("color", attr))
+            setattr(self.mosaic, attr, value)
+            self._changed()
+
+    def _on_filter(self, index):
+        filter_id = self._filter_combo.itemData(index)
+        if filter_id == ADD_FILTERS:
+            added = choose_cube_files(self, self._settings)
+            self._populate_filters()
+            if not added:
+                return
+            filter_id = added[-1]
+        try:
+            chosen = color.get_filter(filter_id) if filter_id else None
+        except ValueError as e:
+            QMessageBox.warning(self, "Filters", f"This filter can't be used: {e}")
+            self._show_filter()
+            return
+        if chosen is not self.mosaic.filter:
+            self._push_undo()
+            self.mosaic.filter = chosen
             self._changed()
 
     def _pick_background(self):

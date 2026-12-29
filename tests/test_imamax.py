@@ -10,12 +10,13 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PIL import Image  # noqa: E402
-from PyQt6.QtCore import QMimeData, QSettings, QUrl  # noqa: E402
-from PyQt6.QtGui import QColor, QPixmap  # noqa: E402
+from PIL import Image, ImageChops, ImageDraw, ImageStat  # noqa: E402
+from PyQt6.QtCore import QMimeData, QSettings, Qt, QUrl  # noqa: E402
+from PyQt6.QtGui import QColor, QColorSpace, QPixmap  # noqa: E402
+from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
-from imamax import mosaic, utils, viewer, wallpaper  # noqa: E402
+from imamax import color, mosaic, utils, viewer, wallpaper  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
@@ -24,6 +25,20 @@ def solid(w, h, color="red"):
     pm = QPixmap(w, h)
     pm.fill(QColor(color))
     return pm
+
+
+def stripes(w, h, step):
+    """Vertical dark / light stripes: plenty of detail to blur or sharpen."""
+    image = Image.new("RGBA", (w, h), (60, 60, 60, 255))
+    draw = ImageDraw.Draw(image)
+    for x in range(0, w, 2 * step):
+        draw.rectangle([x, 0, x + step - 1, h], fill=(200, 190, 180, 255))
+    return image
+
+
+def difference(a, b):
+    """Largest mean difference of any channel, 0–255."""
+    return max(ImageStat.Stat(ImageChops.difference(a.convert("RGB"), b.convert("RGB"))).mean)
 
 
 class AppTest(unittest.TestCase):
@@ -47,6 +62,7 @@ class AppTest(unittest.TestCase):
         for patch in (
                 mock.patch.object(viewer, "QSettings",
                                   lambda *a: QSettings(ini, QSettings.Format.IniFormat)),
+                mock.patch.object(color, "filters_folder", lambda: str(Path(tmp.name) / "filters")),
                 mock.patch.object(QMessageBox, "question", answer("question", yes)),
                 mock.patch.object(QMessageBox, "information", answer("information", yes)),
                 mock.patch.object(QMessageBox, "warning", answer(
@@ -280,6 +296,204 @@ class AppTest(unittest.TestCase):
         QApplication.clipboard().setMimeData(mime)
         self.assertEqual(utils.clipboard_pixmap().width(), 80)
 
+    # ── Adjustments ──────────────────────────────────────────────────
+
+    def test_sliders_keep_tones_in_order_and_highlights_intact(self):
+        for key in color.ADJUSTMENTS[:7]:
+            for value in (-100, -40, 40, 100):
+                with self.subTest(key=key, value=value):
+                    table = color._tone_tables({key: value})
+                    for c in range(3):
+                        curve = table[c * 256:c * 256 + 256]
+                        self.assertEqual(curve, sorted(curve))
+        for key, value in (("exposure", 50), ("brightness", 100)):
+            self.assertLess(color._tone_tables({key: value})[240], 255)
+        self.assertEqual(color._tone_tables({}), list(range(256)) * 4)
+
+    def test_adjustments_keep_transparency(self):
+        image = Image.new("RGBA", (64, 64), (200, 90, 40, 77))
+        edit = {"adjust": {"contrast": 50, "vibrance": 80, "sharpness": 100}, "filter": "warm", "strength": 40}
+        result = color.apply_edit(image, edit)
+        self.assertNotEqual(result.getpixel((5, 5))[:3], (200, 90, 40))
+        self.assertEqual(result.getchannel("A").getextrema(), (77, 77))
+
+    def test_preview_matches_the_result_on_large_photos(self):
+        full = stripes(4800, 600, 60)
+        small = full.resize((1600, 200), Image.Resampling.BOX)
+        for values in ({"blur": 40}, {"sharpness": 100}):
+            with self.subTest(values):
+                preview = color.apply_adjustments(small, values, 4800, 1 / 3)
+                result = color.apply_adjustments(full, values).resize((1600, 200), Image.Resampling.BOX)
+                effect = difference(result, small)
+                self.assertGreater(effect, 1)
+                self.assertLess(difference(preview, result), effect / 5)
+
+    def test_auto_brightens_hazy_photos_and_leaves_blank_ones(self):
+        self.assertEqual(color.auto_adjustments(Image.new("RGBA", (50, 50), "white")), {})
+        self.assertEqual(color.auto_adjustments(Image.new("RGBA", (50, 50), (0, 0, 0, 0))), {})
+        hazy = Image.linear_gradient("L").point([90 + i // 4 for i in range(256)]).convert("RGBA")
+        spread = [hi - lo for lo, hi in (im.convert("L").getextrema() for im in (
+            hazy, color.apply_adjustments(hazy, color.auto_adjustments(hazy))))]
+        self.assertGreater(spread[1], 1.8 * spread[0])
+
+    def test_stored_edit_is_cleaned(self):
+        self.assertEqual(color.clean_edit({"adjust": {"contrast": 500, "blur": -5, "tint": "x", "no": 1},
+                                           "filter": 7}), {"adjust": {"contrast": 100}})
+        self.assertEqual(color.clean_edit({"filter": "bw", "strength": 0}), {})
+        for junk in (None, [], {"adjust": [1]}, {"adjust": {"contrast": float("nan")}}):
+            self.assertEqual(color.clean_edit(junk), {})
+
+    def test_panel_previews_applies_and_repeats(self):
+        for name in ("a.png", "b.png"):
+            stripes(2400, 1500, 60).save(self.dir / name)
+        v = self.open(self.dir / "a.png")
+        self.assertFalse(v._actions["repeat_color"].isEnabled())
+        v._actions["adjust"].trigger()
+        panel = v._color_panel
+        self.assertTrue(panel.isVisible())
+        self.assertFalse(v._actions["next"].isEnabled())
+        panel.set_edit({"adjust": {"contrast": 40, "sharpness": 60}, "filter": "sepia", "strength": 80})
+        for zoom in (1.0, None):
+            v._apply_zoom(zoom) if zoom else v._on_zoom_fit()
+            app.processEvents()
+            v._update_color_preview()
+            preview = utils.qpixmap_to_pil(v._scroll_area.viewport().grab())
+            v._canvas.set_preview(None)
+            before = utils.qpixmap_to_pil(v._scroll_area.viewport().grab())
+            original = v._pixmap
+            v._canvas.set_pixmap(utils.pil_to_qpixmap(
+                color.apply_edit(utils.qpixmap_to_pil(original), panel.edit())))
+            result = utils.qpixmap_to_pil(v._scroll_area.viewport().grab())
+            v._canvas.set_pixmap(original)
+            self.assertGreater(difference(before, result), 5)
+            self.assertLess(difference(preview, result), 0.1 if zoom else 3)
+        self.assertFalse(v._is_modified())
+        QTest.keyClick(panel, Qt.Key.Key_Return)
+        self.assertFalse(panel.isVisible())
+        self.assertTrue(v._is_modified())
+        self.assertEqual(len(v._undo_stack), 1)
+        first = utils.qpixmap_to_pil(v._pixmap)
+
+        v._saved_key = v._pixmap.cacheKey()
+        v._on_next()
+        self.assertEqual(Path(v._current_file).name, "b.png")
+        v._actions["repeat_color"].trigger()
+        self.assertEqual(difference(first, utils.qpixmap_to_pil(v._pixmap)), 0)
+
+    def test_cancelling_the_panel_changes_nothing(self):
+        v = self.open(self.photo())
+        v._actions["filters"].trigger()
+        v._color_panel.set_edit({"filter": "noir"})
+        v._update_color_preview()
+        QTest.keyClick(v, Qt.Key.Key_Escape)
+        self.assertFalse(v._color_panel.isVisible())
+        self.assertIsNone(v._canvas._preview)
+        self.assertFalse(v._is_modified())
+        self.assertEqual(v._undo_stack, [])
+        self.assertTrue(v._actions["save"].isEnabled())
+
+    def test_panel_copes_with_unusual_images(self):
+        Image.new("RGBA", (1, 1), "red").save(self.dir / "dot.png")
+        Image.new("RGB", (9000, 2), "red").save(self.dir / "line.png")
+        Image.new("RGBA", (40, 40), (0, 0, 0, 0)).save(self.dir / "clear.png")
+        self.animation("anim.gif")
+        for name in ("dot.png", "line.png", "clear.png", "anim.gif"):
+            with self.subTest(name):
+                v = self.open(self.dir / name)
+                v._open_color_panel("filters")
+                v._color_panel._on_auto()
+                v._color_panel.set_edit({"adjust": {"blur": 100, "sharpness": 100, "tint": 9}, "filter": "cool"})
+                v._update_color_preview()
+                v._on_color_apply()
+                self.assertTrue(v._is_modified())
+
+    def test_opening_another_image_closes_the_panel(self):
+        v = self.open(self.photo("a.jpg"))
+        v._open_color_panel("adjust")
+        v.open_file(str(self.photo("b.jpg")))
+        self.assertFalse(v._color_panel.isVisible())
+        self.assertIsNone(v._color_source)
+
+    # ── Filters ──────────────────────────────────────────────────────
+
+    def cube(self, name, text):
+        (self.dir / name).write_text(text, encoding="utf-8")
+        return str(self.dir / name)
+
+    def test_cube_files_load(self):
+        gray = Image.new("RGBA", (4, 4), (255, 128, 0, 200))
+        corners = [(b, g, r) for b in (0, 1) for g in (0, 1) for r in (0, 1)]  # red changes fastest
+        rows = "\n".join(f"{b} {g} {r}" for b, g, r in corners)               # …and swaps with blue
+        swap = color.read_cube(self.cube("swap.cube", f'# note\nTITLE "Swap"\nLUT_3D_SIZE 2\n\n{rows}\n'))
+        self.assertEqual(swap.apply(gray).getpixel((0, 0)), (0, 128, 255, 200))
+        self.assertEqual(swap.apply(gray, 0).getpixel((0, 0)), (255, 128, 0, 200))
+        self.assertEqual(swap.apply(gray, 50).getpixel((0, 0))[1:], (128, 127, 200))
+        invert = color.read_cube(self.cube("invert.cube", "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n"))
+        self.assertEqual(invert.apply(gray).getpixel((0, 0)), (0, 127, 255, 200))
+        half = color.read_cube(self.cube("half.cube", "LUT_1D_SIZE 2\nDOMAIN_MAX 0.5 0.5 0.5\n0 0 0\n1 1 1\n"))
+        self.assertEqual(half.apply(gray).getpixel((0, 0)), (255, 255, 0, 200))
+
+    def test_bad_cube_files_are_refused(self):
+        for text in ("", "hello", "LUT_3D_SIZE 2\n0 0 0\n", "LUT_3D_SIZE x\n", "LUT_3D_SIZE 200\n0 0 0\n",
+                     "LUT_1D_SIZE 2\n0 0\n1 1 1\n", "LUT_1D_SIZE 2\n0 0 nan\n1 1 1\n",
+                     "LUT_1D_SIZE 2\nDOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\n0 0 0\n1 1 1\n"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                color.read_cube(self.cube("bad.cube", text))
+        with self.assertRaises(ValueError):
+            color.read_cube(str(self.dir / "missing.cube"))
+
+    def test_added_filters_are_kept_and_can_be_removed(self):
+        path = self.cube("My Look.cube", "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n")
+        v = self.open(self.photo())
+        v._open_color_panel("filters")
+        with mock.patch.object(QFileDialog, "getOpenFileNames", staticmethod(lambda *a: ([path], ""))):
+            v._color_panel._on_add()
+            v._color_panel._on_add()  # again: no second copy
+        self.assertEqual(color.available_filters()[-1], ("My Look.cube", "My Look"))
+        self.assertEqual(len(os.listdir(color.filters_folder())), 1)
+        self.assertEqual(v._color_panel.edit(), {"filter": "My Look.cube", "strength": 100})
+        os.remove(path)  # the copy is independent of the original
+        v._on_color_apply()
+        self.assertTrue(v._is_modified())
+        v._open_color_panel("filters")
+        v._color_panel._on_last()
+        v._color_panel._on_remove()
+        self.assertEqual(os.listdir(color.filters_folder()), [])
+        v._close_color_panel()
+        self.dialogs.clear()
+        v._on_repeat_color()  # its filter is gone: say so and change nothing
+        self.assertEqual([kind for kind, _ in self.dialogs], ["warning"])
+        self.assertEqual(len(v._undo_stack), 1)
+
+    # ── Color profiles ───────────────────────────────────────────────
+
+    def test_wide_gamut_photos_are_converted_and_saved_as_srgb(self):
+        p3 = QColorSpace(QColorSpace.NamedColorSpace.DisplayP3)
+        for name in ("p3.png", "p3.jpg"):
+            with self.subTest(name):
+                Image.new("RGB", (40, 30), (200, 100, 100)).save(
+                    self.dir / name, icc_profile=bytes(p3.iccProfile()), quality=100)
+                pixmap, _ = utils.load_image(str(self.dir / name))
+                shown = pixmap.toImage().pixelColor(5, 5).getRgb()[:3]
+                for value, expected in zip(shown, (215, 93, 97)):  # from LittleCMS
+                    self.assertAlmostEqual(value, expected, delta=2)
+                out = str(self.dir / ("saved-" + name))
+                utils.save_image(pixmap, out, 100, metadata_from=str(self.dir / name))
+                again = utils.load_image(out)[0].toImage().pixelColor(5, 5).getRgb()[:3]
+                for value, expected in zip(again, shown):  # not converted twice
+                    self.assertAlmostEqual(value, expected, delta=2)
+
+    def test_ordinary_and_unreadable_profiles_are_left_alone(self):
+        srgb = bytes(QColorSpace(QColorSpace.NamedColorSpace.SRgb).iccProfile())
+        for profile in (srgb, b"not a profile" * 20):
+            path = str(self.dir / "photo.png")
+            Image.new("RGB", (40, 30), (200, 100, 100)).save(path, icc_profile=profile)
+            pixmap, _ = utils.load_image(path)
+            self.assertEqual(pixmap.toImage().pixelColor(5, 5).getRgb()[:3], (200, 100, 100))
+            utils.save_image(pixmap, path, metadata_from=path)
+            with Image.open(path) as im:
+                self.assertEqual(im.info["icc_profile"], profile)
+
     # ── Crop bar and wallpaper maker ─────────────────────────────────
 
     def test_crop_buttons_fit_in_a_narrow_window(self):
@@ -313,6 +527,46 @@ class AppTest(unittest.TestCase):
         with Image.open(self.dir / "wall.webp") as im:
             self.assertEqual(im.size, (maker.mosaic.width, maker.mosaic.height))
         self.assertFalse(maker.has_unsaved_work())
+
+    def test_matching_brings_images_together(self):
+        m = mosaic.Mosaic(800, 400)
+        m.spacing = 0
+        for name, shade in (("dark blue", "#203060"), ("light orange", "#e0b080")):
+            m.add_image(solid(400, 400, shade), name)
+
+        def gap():
+            image = mosaic.render(m)
+            left, right = image.pixelColor(100, 200), image.pixelColor(700, 200)
+            return sum(abs(a - b) for a, b in zip(left.getRgb(), right.getRgb()))
+        before = gap()
+        m.match = 50
+        halfway = gap()
+        m.match = 100
+        self.assertLess(gap(), halfway)
+        self.assertLess(halfway, before)
+
+    def test_wallpaper_colors_are_undoable_and_exported(self):
+        v = self.open(self.photo())
+        maker = v._wallpaper_maker()
+        maker.show()
+        maker.add_images([(solid(300, 200), "one"), (solid(200, 300, "blue"), "two")])
+        plain = mosaic.render(maker.mosaic)
+        maker._on_filter(maker._filter_combo.findData("bw"))
+        maker._match.setValue(0)
+        maker._on_color("match", 60)
+        app.processEvents()
+        x, y = maker.mosaic.width // 4, maker.mosaic.height // 4
+        r, g, b, _ = mosaic.render(maker.mosaic).pixelColor(x, y).getRgb()
+        self.assertEqual((r, g), (g, b))
+        self.assertEqual(maker._match.value(), 60)
+        maker._on_undo()
+        maker._on_undo()
+        self.assertEqual(mosaic.render(maker.mosaic), plain)
+        self.assertEqual(maker._filter_combo.currentText(), "None")
+        maker._on_redo()
+        self.assertEqual(maker._filter_combo.currentText(), "Black & White")
+        maker._on_new()
+        self.assertIsNone(maker.mosaic.filter)
 
     def test_wallpaper_path_is_escaped_for_gnome(self):
         calls = []

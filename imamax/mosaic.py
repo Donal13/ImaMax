@@ -17,6 +17,9 @@ from collections import namedtuple
 from PyQt6.QtCore import QPointF, QRect, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QImage, QPainter, QTransform
 
+from .color import average_tone, image_tone, match_filter
+from .utils import pil_to_qpixmap, qpixmap_to_pil
+
 PROXY_MAX = 1600    # longest side of the downscaled copy used while editing
 MIN_SHARE = 0.04    # smallest share of a split a divider drag may leave a cell
 SIDES = ("left", "right", "top", "bottom")
@@ -39,6 +42,7 @@ class Cell:
     def __init__(self):
         self.pixmap = None        # full resolution
         self.proxy = None         # downscaled copy for on-screen editing
+        self.tone = None          # overall brightness and color, for matching
         self.name = ""
         self.fit = False          # False: fill the slot (crops); True: fit inside it
         self.zoom = 1.0           # on top of fill / fit
@@ -48,6 +52,7 @@ class Cell:
     def set_image(self, pixmap, name=""):
         self.pixmap = pixmap
         self.proxy = _proxy(pixmap) if pixmap is not None else None
+        self.tone = image_tone(qpixmap_to_pil(self.proxy)) if pixmap is not None else None
         self.name = name
         self.fit = False
         self.reset_view()
@@ -75,10 +80,11 @@ class Cell:
         return self.pixmap.width() / self.pixmap.height()
 
     def contents(self):
-        return (self.pixmap, self.proxy, self.name, self.fit, self.zoom, self.center)
+        return (self.pixmap, self.proxy, self.tone, self.name, self.fit, self.zoom, self.center)
 
     def set_contents(self, contents):
-        self.pixmap, self.proxy, self.name, self.fit, self.zoom, self.center = contents
+        (self.pixmap, self.proxy, self.tone, self.name, self.fit, self.zoom,
+         self.center) = contents
         self.touch()
 
     def clone(self):
@@ -152,9 +158,15 @@ class Mosaic:
         self.margin = 0
         self.radius = 0
         self.background = QColor(20, 20, 20)
+        self.reset_color()
         # While True the layout re-flows itself (in reading order) as images
         # are added or the canvas changes shape; hand edits switch it off.
         self.auto = True
+
+    def reset_color(self):
+        self.match = 0              # 0–100: how far images move towards a shared tone
+        self.filter = None          # color.Filter over every image, or None
+        self.filter_strength = 100
 
     # ── Queries ──────────────────────────────────────────────────────
 
@@ -216,6 +228,15 @@ class Mosaic:
             if c is cell:
                 return rect
         return QRectF()
+
+    def coloring(self):
+        """{cell: ((Filter, strength), …)}: what to run over each cell's image."""
+        cells = [c for c in self.leaves() if c.pixmap is not None]
+        tones = [c.tone for c in cells if c.tone is not None]
+        target = average_tone(tones) if self.match and len(tones) > 1 else None
+        shared = ((self.filter, self.filter_strength),) if self.filter and self.filter_strength else ()
+        return {c: (((match_filter(c.tone, target), self.match),) if target and c.tone else ()) + shared
+                for c in cells}
 
     # ── Structure edits ──────────────────────────────────────────────
 
@@ -365,10 +386,12 @@ class Mosaic:
 
     def snapshot(self):
         return (self.root.clone(), self.width, self.height, self.spacing,
-                self.margin, self.radius, QColor(self.background), self.auto)
+                self.margin, self.radius, QColor(self.background), self.auto,
+                self.match, self.filter, self.filter_strength)
 
     def restore(self, snap):
-        root, self.width, self.height, self.spacing, self.margin, self.radius, bg, self.auto = snap
+        (root, self.width, self.height, self.spacing, self.margin, self.radius, bg, self.auto,
+         self.match, self.filter, self.filter_strength) = snap
         self.root = root.clone()
         self.background = QColor(bg)
 
@@ -516,11 +539,12 @@ def clamp_center(cell, rect):
             _clamp_axis(cell.center[1], placed.height(), rect.height()))
 
 
-def cell_piece(cell, rect, source, source_scale=1.0):
+def cell_piece(cell, rect, source, source_scale=1.0, coloring=()):
     """The visible part of the cell's image, resampled for `rect`.
 
     source: the pixmap to sample (full image or its proxy); source_scale is
-    its size relative to the full image. Returns (piece, pos, visible) —
+    its size relative to the full image; coloring: the cell's entry from
+    Mosaic.coloring(). Returns (piece, pos, visible) —
     `piece` should be drawn with its top-left at `pos`, clipped to `visible` —
     or None if nothing shows.
     """
@@ -538,6 +562,11 @@ def cell_piece(cell, rect, source, source_scale=1.0):
     piece = source.copy(QRect(x0, y0, x1 - x0, y1 - y0)).scaled(
         max(1, round((x1 - x0) * k)), max(1, round((y1 - y0) * k)),
         Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    if coloring:  # on the resampled piece: far fewer pixels than the whole photo
+        image = qpixmap_to_pil(piece)
+        for look, strength in coloring:
+            image = look.apply(image, strength)
+        piece = pil_to_qpixmap(image)
     return piece, QPointF(placed.left() + x0 * k, placed.top() + y0 * k), visible
 
 
@@ -563,9 +592,10 @@ def render(mosaic):
     img.fill(mosaic.background)
     painter = QPainter(img)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    coloring = mosaic.coloring()
     for cell, rect in mosaic.layout()[0]:
         if cell.pixmap is not None:
-            piece = cell_piece(cell, rect, cell.pixmap)
+            piece = cell_piece(cell, rect, cell.pixmap, coloring=coloring[cell])
             if piece:
                 draw_piece(painter, *piece, mosaic.radius)
     painter.end()

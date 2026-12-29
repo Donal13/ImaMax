@@ -1,20 +1,18 @@
-"""Dialogs: paste-to-side, resize, live-preview adjustments, keyboard shortcuts."""
+"""Dialogs: paste-to-side, resize, keyboard shortcuts, choosing where to save."""
 
 import os
 
-from PyQt6.QtCore import QEvent, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QRect, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractSpinBox, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSlider, QSpinBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .icons import icon, swatch
-from .utils import (
-    ADJUSTMENT_DEFAULTS, SAVE_FILTERS, can_save, paste_layout, save_filter_for, with_image_suffix,
-)
+from .utils import SAVE_FILTERS, can_save, paste_layout, save_filter_for, with_image_suffix
 
 PREVIEW_THUMB = 480  # longest side of the thumbnails the paste preview draws
 
@@ -398,109 +396,6 @@ class ResizeDialog(QDialog):
 
     def get_method(self):
         return self.method_combo.currentData()
-
-
-class AdjustmentsDialog(QDialog):
-    """Brightness / contrast / saturation / sharpness / blur with live preview."""
-
-    preview_requested = pyqtSignal(dict)
-
-    # (key, label, slider min, slider max, default, to-value divisor)
-    SLIDERS = [
-        ("brightness", "Brightness", 10, 300, 100, 100.0),
-        ("contrast", "Contrast", 10, 300, 100, 100.0),
-        ("saturation", "Saturation", 0, 300, 100, 100.0),
-        ("sharpness", "Sharpness", 0, 300, 100, 100.0),
-        ("blur", "Blur", 0, 100, 0, 10.0),
-    ]
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Adjustments")
-        self.setMinimumWidth(440)
-
-        self._sliders = {}
-        self._value_labels = {}
-
-        self._debounce = QTimer(self)
-        self._debounce.setSingleShot(True)
-        self._debounce.setInterval(120)
-        self._debounce.timeout.connect(self._emit_preview)
-
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-
-        for key, text, lo, hi, default, _div in self.SLIDERS:
-            row = QHBoxLayout()
-            slider = QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(lo, hi)
-            slider.setValue(default)
-            slider.setToolTip("Double-click to reset")
-            slider.installEventFilter(self)
-            slider.valueChanged.connect(lambda _v, k=key: self._on_slider_changed(k))
-            value_label = QLabel()
-            value_label.setMinimumWidth(52)
-            value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            value_label.setStyleSheet("font-family: monospace;")
-            row.addWidget(slider)
-            row.addWidget(value_label)
-            form.addRow(text + ":", row)
-            self._sliders[key] = slider
-            self._value_labels[key] = value_label
-            self._update_value_label(key)
-
-        layout.addLayout(form)
-
-        btn_row = QHBoxLayout()
-        self._preview_check = QCheckBox("Preview")
-        self._preview_check.setChecked(True)
-        self._preview_check.setToolTip("Untick to compare with the original")
-        self._preview_check.toggled.connect(self._emit_preview)
-        btn_row.addWidget(self._preview_check)
-        reset_btn = QPushButton("Reset")
-        reset_btn.setAutoDefault(False)
-        reset_btn.clicked.connect(self._on_reset)
-        btn_row.addWidget(reset_btn)
-        btn_row.addStretch()
-        btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                                   | QDialogButtonBox.StandardButton.Cancel)
-        btn_box.accepted.connect(self.accept)
-        btn_box.rejected.connect(self.reject)
-        btn_row.addWidget(btn_box)
-        layout.addLayout(btn_row)
-
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.MouseButtonDblClick and isinstance(obj, QSlider):
-            for key, _text, _lo, _hi, default, _div in self.SLIDERS:
-                if self._sliders[key] is obj:
-                    obj.setValue(default)
-            return True
-        return super().eventFilter(obj, event)
-
-    def _emit_preview(self):
-        self.preview_requested.emit(self.get_values() if self._preview_check.isChecked()
-                                    else dict(ADJUSTMENT_DEFAULTS))
-
-    def _on_slider_changed(self, key):
-        self._update_value_label(key)
-        self._debounce.start()
-
-    def _update_value_label(self, key):
-        slider = self._sliders[key]
-        if key == "blur":
-            self._value_labels[key].setText(f"{slider.value() / 10.0:.1f} px")
-        else:
-            self._value_labels[key].setText(f"{slider.value()}%")
-
-    def _on_reset(self):
-        for key, _text, _lo, _hi, default, _div in self.SLIDERS:
-            self._sliders[key].setValue(default)
-
-    def get_values(self):
-        values = dict(ADJUSTMENT_DEFAULTS)
-        for key, _text, _lo, _hi, _default, div in self.SLIDERS:
-            values[key] = self._sliders[key].value() / div
-        return values
 
 
 class ShortcutsDialog(QDialog):

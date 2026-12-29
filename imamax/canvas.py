@@ -48,7 +48,8 @@ class ImageCanvas(QWidget):
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._pixmap = None        # image (or current animation frame) being shown
-        self._preview = None       # temporary stand-in, e.g. adjustments preview
+        self._preview = None       # temporary stand-in while adjusting colors
+        self._detail = None        # (pixmap, image rect): sharper version of part of it
         self._scaled = None        # cached smooth downscale of _pixmap
         self._scaled_key = None
         self._zoom = 1.0
@@ -87,9 +88,21 @@ class ImageCanvas(QWidget):
         self._pixmap = pixmap
         self.update()
 
-    def set_preview(self, pixmap):
+    def set_preview(self, pixmap, detail=None, detail_rect=None):
+        """Show `pixmap`, a small stand-in for the image (None: the image again), with
+        `detail` over it covering `detail_rect`, in image pixels, at screen resolution."""
         self._preview = pixmap
+        self._detail = (detail, QRect(detail_rect)) if detail is not None else None
         self.update()
+
+    def visible_image_rect(self):
+        """The part of the image in view, in image pixels."""
+        if self._pixmap is None:
+            return QRect()
+        area = QRectF(self.visibleRegion().boundingRect()).intersected(self.image_rect())
+        sx, sy = self._scale_xy()
+        return QRectF((area.x() - self._pad) / sx, (area.y() - self._pad) / sy,
+                      area.width() / sx, area.height() / sy).toAlignedRect().intersected(self._full_rect())
 
     def set_zoom(self, zoom):
         if zoom != self._zoom:
@@ -550,6 +563,12 @@ class ImageCanvas(QWidget):
         if self._preview is not None:
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.drawPixmap(target, self._preview, QRectF(self._preview.rect()))
+            if self._detail is not None:
+                detail, r = self._detail
+                sx, sy = self._scale_xy()
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._zoom < SHARP_ZOOM)
+                p.drawPixmap(QRectF(self._pad + r.x() * sx, self._pad + r.y() * sy,
+                                    r.width() * sx, r.height() * sy), detail, QRectF(detail.rect()))
             return
         src = self._pixmap
         disp = self._display_size()

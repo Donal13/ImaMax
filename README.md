@@ -19,18 +19,35 @@ your screen. Built with PyQt6 and Pillow.
 - Zoom at the mouse cursor (Ctrl+wheel) through standard zoom stops, sharp
   pixels from 200% up, drag-to-pan, double-click to toggle fit/100%, and a
   zoom box in the status bar
-- Adjustments dialog with live preview and before/after toggle: brightness,
-  contrast, saturation, sharpness, blur
+- **Adjustments and filters** (below) in a side panel, with a live histogram;
+  repeat the last ones on the next image with `Shift+A`
 - Rotate, flip, resize (pixels or %, Lanczos / bilinear / nearest-neighbor),
   grayscale
 - Folder navigation in natural order (`img2` before `img10`), animated GIF
   playback, EXIF-aware orientation
 - Undo/redo, unsaved-changes protection, safe move-to-trash
-- Careful saving: keeps camera details (EXIF) and color profiles, never
-  overwrites an animation with a single frame, and leaves the original intact
-  if a save fails
+- True colors for wide-gamut photos (Display P3, Adobe RGB…): embedded color
+  profiles are converted to sRGB on opening, and edited images are saved as sRGB
+- Careful saving: keeps camera details (EXIF), never overwrites an animation
+  with a single frame, and leaves the original intact if a save fails
 - Full screen that hides everything but the image; right-click context menu
 - Remembers window geometry, last folder, recent files, and view options
+
+## Adjustments and filters
+
+Press `A` for adjustments or `F` for filters. Both open a panel beside the
+image, so you can keep zooming and panning while you work.
+
+- **Adjust**: exposure, brightness, contrast, highlights, shadows, temperature,
+  tint, vibrance, saturation, sharpness and blur. **Auto** sets the sliders
+  from the image as a starting point; double-click a slider to reset it.
+- **Filters**: Vivid, Warm, Cool, Faded Film, Teal & Orange, Sepia, Black &
+  White and Noir, with a strength slider. *Add .cube Files…* adds any look in
+  the standard `.cube` format (1D, or 3D up to 65 points per side). They are
+  kept in `~/.config/ImaMax/filters`.
+- The preview shows what you'll get: at 100% zoom and above, it's exact.
+- `Shift+A` applies the last adjustments and filter to the image on screen, so
+  a whole folder can get the same treatment.
 
 ## Wallpaper Maker
 
@@ -52,6 +69,8 @@ at your screen's resolution; presets cover common monitors and phones.
   whole image instead of filling the cell, `R` to rotate. A warning appears
   if an image would be enlarged enough to look soft.
 - **Style**: gap, outer margin, rounded corners and background color.
+- **Color**: *Match* brings the images towards one brightness and color balance
+  so they look like a set, and *Filter* gives them all the same look.
 - **Finish**: *Set as Wallpaper* saves to `~/Pictures/Wallpapers` and applies
   it (KDE Plasma, GNOME/Cinnamon or Windows); *Save As* writes PNG, JPEG or
   WebP; *Open in Viewer* hands it to the main window for further editing.
@@ -121,7 +140,8 @@ Press `F1` in the app for a searchable list.
 | `Ctrl+Alt+I` | Resize |
 | `Ctrl+L` / `Ctrl+R` | Rotate left / right |
 | `H` / `V` | Flip horizontal / vertical |
-| `A` | Adjustments |
+| `A` / `F` | Adjustments / Filters |
+| `Shift+A` | Repeat the last adjustments and filter |
 | `Ctrl+Shift+M` | Wallpaper Maker |
 | `W` | Add the image (or crop selection) to the wallpaper |
 | `←` `→`, `Backspace` `Space` | Previous / Next image |
@@ -132,6 +152,8 @@ Press `F1` in the app for a searchable list.
 drag outside to start over; `Shift` keeps proportions; arrow keys nudge
 (`Shift`: 10 px); `X` swaps portrait/landscape; `Ctrl+A` resets; `Space`+drag
 or middle-drag pans; `Enter` or double-click crops; `Esc` cancels.
+
+**While adjusting:** `Enter` applies, `Esc` cancels.
 
 **In the Wallpaper Maker:** arrow keys select a neighboring cell;
 `Ctrl+Shift`+arrow pastes beside it; `F` fit/fill, `R` rotate, `0` reset,
@@ -149,11 +171,13 @@ imamax/
   viewer.py            main window: actions, menus, toolbar, file handling
   canvas.py            image display: zoomed rendering, crop tool, panning
   widgets.py           crop options bar, status-bar zoom control
-  dialogs.py           paste-to-side, resize, adjustments, shortcuts dialogs
+  color.py             adjustments, filters, .cube files, color matching
+  color_panel.py       adjustments and filters side panel, histogram
+  dialogs.py           paste-to-side, resize, shortcuts dialogs
   wallpaper.py         Wallpaper Maker window and its interactive canvas
   mosaic.py            mosaic model: split-tree layout, templates, rendering
   icons.py             built-in toolbar/menu icons (tinted to the theme)
-  utils.py             image loading and saving, PIL/Qt conversion, compositing
+  utils.py             image loading and saving, color profiles, compositing
   imamax.svg           application icon
 install.sh             per-user installer for Linux desktops
 ImaMax.desktop         menu entry (install.sh fills in the path)

@@ -1,5 +1,5 @@
-"""Shared helpers: image loading and saving, PIL/Qt conversion, sorting,
-adjustments, paste-to-side compositing, resizing and zoom steps."""
+"""Shared helpers: image loading and saving, color profiles, PIL/Qt conversion,
+sorting, paste-to-side compositing, resizing and zoom steps."""
 
 import io
 import os
@@ -8,9 +8,9 @@ from pathlib import Path
 
 from PyQt6.QtCore import QBuffer, QIODevice, QRect, QSaveFile, QSize, Qt
 from PyQt6.QtGui import (
-    QColor, QGuiApplication, QImage, QImageReader, QImageWriter, QPainter, QPixmap,
+    QColor, QColorSpace, QGuiApplication, QImage, QImageReader, QImageWriter, QPainter, QPixmap,
 )
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps, features
+from PIL import Image, ImageOps, features
 
 SUPPORTED_FORMATS = (
     ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".tif",
@@ -43,8 +43,40 @@ def natural_key(path):
     return [int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", name)]
 
 
+# ── Color profiles ───────────────────────────────────────────────────
+# Images are converted to sRGB as they load, so wide-gamut photos show their
+# real colors and images from different sources can be combined.
+
+_SRGB = QColorSpace(QColorSpace.NamedColorSpace.SRgb)
+
+
+def _is_srgb(space):
+    """sRGB, or so close (a PNG that only says "gamma 2.2") that it's meant to be."""
+    if space == _SRGB:
+        return True
+    return (space.primaries() == QColorSpace.Primaries.SRgb
+            and space.transferFunction() == QColorSpace.TransferFunction.Gamma
+            and abs(space.gamma() - 2.2) < 0.05)
+
+
+def _to_srgb(image):
+    space = image.colorSpace()
+    if not space.isValid() or _is_srgb(space):
+        return image
+    converted = image.convertedToColorSpace(_SRGB)
+    return image if converted.isNull() else converted
+
+
+def _saved_profile(profile):
+    """The profile to embed when saving an image whose file had `profile`."""
+    space = QColorSpace.fromIccProfile(profile)
+    if space.isValid() and not _is_srgb(space):
+        return bytes(_SRGB.iccProfile())  # load_image() converted the pixels
+    return profile
+
+
 def load_image(filepath):
-    """Load an image respecting EXIF orientation.
+    """Load an image respecting EXIF orientation and its color profile.
 
     Returns (pixmap, is_animated); pixmap is null on failure.
     """
@@ -53,13 +85,16 @@ def load_image(filepath):
     is_animated = reader.supportsAnimation() and reader.imageCount() > 1
     image = reader.read()
     if not image.isNull():
-        return QPixmap.fromImage(image), is_animated
+        return QPixmap.fromImage(_to_srgb(image)), is_animated
     # Pillow reads some files Qt can't (which ones depends on Qt's plugins)
     try:
         with Image.open(filepath) as im:
             # Shown as a still, but saving must know there are more frames
             is_animated = getattr(im, "is_animated", False)
-            return pil_to_qpixmap(ImageOps.exif_transpose(im)), is_animated
+            image = pil_to_qimage(ImageOps.exif_transpose(im))
+            if im.info.get("icc_profile") and im.mode in _PROFILE_MODES:
+                image.setColorSpace(QColorSpace.fromIccProfile(im.info["icc_profile"]))
+            return QPixmap.fromImage(_to_srgb(image)), is_animated
     except Exception:  # Pillow raises many types on damaged files
         return QPixmap(), False
 
@@ -70,6 +105,9 @@ def load_image(filepath):
 # copyright, and the camera-settings and GPS blocks. The rest (orientation,
 # strip offsets…) describes the old pixels and would be wrong for the new ones.
 _KEPT_EXIF = {270, 271, 272, 305, 306, 315, 33432, 0x8769, 0x8825}
+
+# Images whose profile still describes them once they are RGB
+_PROFILE_MODES = ("RGB", "RGBA", "P")
 
 
 def can_save(path):
@@ -100,8 +138,8 @@ def _source_metadata(source, size):
     options = {}
     try:
         with Image.open(source) as im:
-            if im.info.get("icc_profile") and im.mode in ("RGB", "RGBA", "P"):
-                options["icc_profile"] = im.info["icc_profile"]
+            if im.info.get("icc_profile") and im.mode in _PROFILE_MODES:
+                options["icc_profile"] = _saved_profile(im.info["icc_profile"])
             exif = im.getexif()
             for tag in list(exif):
                 if tag not in _KEPT_EXIF:
@@ -206,42 +244,16 @@ def qpixmap_to_pil(pixmap):
     return Image.frombytes("RGBA", (width, height), bytes(ptr))
 
 
-def pil_to_qpixmap(pil_image):
+def pil_to_qimage(pil_image):
     if pil_image.mode != "RGBA":
         pil_image = pil_image.convert("RGBA")
     data = pil_image.tobytes("raw", "RGBA")
-    qimage = QImage(data, pil_image.width, pil_image.height,
-                    QImage.Format.Format_RGBA8888).copy()
-    return QPixmap.fromImage(qimage)
+    return QImage(data, pil_image.width, pil_image.height,
+                  QImage.Format.Format_RGBA8888).copy()
 
 
-ADJUSTMENT_DEFAULTS = {
-    "brightness": 1.0,
-    "contrast": 1.0,
-    "saturation": 1.0,
-    "sharpness": 1.0,
-    "blur": 0.0,
-}
-
-
-def apply_adjustments(pil_image, values):
-    """Apply enhancement factors (1.0 = unchanged) and a Gaussian blur radius."""
-    img = pil_image
-    if abs(values.get("brightness", 1.0) - 1.0) > 1e-3:
-        img = ImageEnhance.Brightness(img).enhance(values["brightness"])
-    if abs(values.get("contrast", 1.0) - 1.0) > 1e-3:
-        img = ImageEnhance.Contrast(img).enhance(values["contrast"])
-    if abs(values.get("saturation", 1.0) - 1.0) > 1e-3:
-        img = ImageEnhance.Color(img).enhance(values["saturation"])
-    if abs(values.get("sharpness", 1.0) - 1.0) > 1e-3:
-        img = ImageEnhance.Sharpness(img).enhance(values["sharpness"])
-    if values.get("blur", 0.0) > 1e-3:
-        img = img.filter(ImageFilter.GaussianBlur(radius=values["blur"]))
-    return img
-
-
-def is_default_adjustments(values):
-    return all(abs(values.get(k, d) - d) < 1e-3 for k, d in ADJUSTMENT_DEFAULTS.items())
+def pil_to_qpixmap(pil_image):
+    return QPixmap.fromImage(pil_to_qimage(pil_image))
 
 
 def paste_layout(current_size, pasted_size, side, align, gap, scale_to_match):
